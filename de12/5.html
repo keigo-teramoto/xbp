@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>バイブコーディング：野球ゲーム</title>
+    <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+    <h1>バイブコーディング：野球ゲーム</h1>
+
+    <div>
+        <h2>どんなプログラムか</h2>
+        <div>
+            3回勝負の野球ゲーム。ブラウザで動く。<br>
+            表は自分が打つ。ピッチャーの球に合わせてカーソルを動かして、クリックでスイングする。<br>
+            裏は自分が投げる。1〜3キーで球種を選んで、投げたい場所をクリックする。<br>
+            打つ側と投げる側のもう一方はCPUが動かす。ストライク・ボール・ファウル・アウト・走者・得点も数えていて、3回が終わった時点で点数が多いほうが勝ち。<br>
+            打球の速さや角度、見逃しや空振りの割合は、実際の野球のデータに近づけてある。
+        </div>
+    </div>
+
+    <div>
+        <h2>遊ぶ</h2>
+        <ul>
+            <li><a href="./baseball/2d.html" target="_blank">2D版</a></li>
+            <li><a href="./baseball/3d.html" target="_blank">3D版（インターネット接続が必要）</a></li>
+        </ul>
+    </div>
+
+    <!-- 実行している動画をここに入れる
+    <div>
+        <h2>実行の様子</h2>
+        <iframe width="560" height="315" src="https://www.youtube.com/embed/動画ID" title="YouTube video player" frameborder="0" allowfullscreen></iframe>
+    </div>
+    -->
+
+    <div>
+        <h2>コード（2D版）</h2>
+        <div>APIキーは使っていない。</div>
+<xmp>
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3回勝負！野球ゲーム</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; padding: 10px;
+    background: #10202f; color: #fff;
+    font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+  }
+  canvas {
+    width: min(800px, 100%, calc((100vh - 110px) * 4 / 3));
+    aspect-ratio: 4 / 3; border-radius: 10px; touch-action: none; cursor: crosshair;
+  }
+  #controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; min-height: 42px; }
+  button {
+    font: inherit; font-weight: bold; padding: 8px 18px; border: 2px solid #567;
+    border-radius: 8px; background: #1d3347; color: #fff; cursor: pointer;
+  }
+  button.on { background: #e8a91c; border-color: #ffd668; color: #222; }
+  p { margin: 0; font-size: 13px; color: #aac; text-align: center; }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="600"></canvas>
+<div id="controls"></div>
+<p>打つ：マウスでミートカーソルを合わせてクリック（またはスペース）／投げる：球種を選んで（1〜3キー）狙う場所をクリック</p>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const controls = document.getElementById('controls');
+
+const INNINGS = 3;
+const ZONE = { x: 340, y: 380, w: 120, h: 130 };
+const RELEASE = { x: 400, y: 250 };
+const PITCHES = [
+  { name: 'ストレート', time: 750,  bx: 0,   by: 0,  kmh: 148, wild: 14 },
+  { name: 'カーブ',     time: 1050, bx: 90,  by: -60, kmh: 112, wild: 20 },
+  { name: 'フォーク',   time: 880,  bx: 0,   by: -85, kmh: 132, wild: 24 },
+];
+
+let g;               // 試合の状態
+let ball = null;     // 投球中のボール
+let hitAnim = null;  // 打球の演出
+let cursor = { x: 400, y: 445 };
+let selected = 0;
+let message = { text: '', sub: '', until: 0 };
+let timer = null;
+
+function newGame() {
+  g = {
+    phase: 'title', inning: 1, half: 0, balls: 0, strikes: 0, outs: 0,
+    bases: [false, false, false], score: [0, 0], hits: [0, 0],
+    line: [[], []],
+  };
+}
+
+const batting = () => g.half === 0;  // 表はプレイヤーの攻撃
+const rand = (a, b) => a + Math.random() * (b - a);
+const inZone = (x, y) =>
+  x >= ZONE.x - 6 && x <= ZONE.x + ZONE.w + 6 && y >= ZONE.y - 6 && y <= ZONE.y + ZONE.h + 6;
+
+function later(fn, ms) { clearTimeout(timer); timer = setTimeout(fn, ms); }
+
+function say(text, sub = '', ms = 1300) {
+  message = { text, sub, until: performance.now() + ms };
+}
+
+function startGame() {
+  newGame();
+  startHalf();
+}
+
+function startHalf() {
+  g.balls = g.strikes = g.outs = 0;
+  g.bases = [false, false, false];
+  g.line[g.half][g.inning - 1] = 0;
+  say(`${g.inning}回${g.half ? 'ウラ' : 'オモテ'}`, batting() ? 'あなたの攻撃！' : 'あなたが投げます', 1600);
+  g.phase = 'wait';
+  renderControls();
+  later(readyPitch, 1700);
+}
+
+function readyPitch() {
+  ball = null;
+  hitAnim = null;
+  if (batting()) {
+    g.phase = 'wait';
+    later(cpuPitch, rand(500, 1200));
+  } else {
+    g.phase = 'aim';
+  }
+}
+
+// ---- 投球 ----
+function throwBall(type, tx, ty) {
+  const p = PITCHES[type];
+  ball = {
+    type: p,
+    tx: tx + rand(-p.wild, p.wild),
+    ty: ty + rand(-p.wild, p.wild),
+    start: performance.now(),
+    swung: null,
+    swingAt: null,
+  };
+  g.phase = 'pitch';
+}
+
+function cpuPitch() {
+  const r = Math.random();
+  const type = r < 0.5 ? 0 : r < 0.75 ? 1 : 2;
+  const strike = Math.random() < 0.68;
+  let tx = rand(ZONE.x + 10, ZONE.x + ZONE.w - 10);
+  let ty = rand(ZONE.y + 10, ZONE.y + ZONE.h - 10);
+  if (!strike) {
+    if (Math.random() < 0.5) tx = Math.random() < 0.5 ? ZONE.x - 40 : ZONE.x + ZONE.w + 40;
+    else ty = Math.random() < 0.5 ? ZONE.y - 40 : ZONE.y + ZONE.h + 35;
+  }
+  throwBall(type, tx, ty);
+}
+
+// t=0 でリリース、t=1 でホームベース到達。変化量は途中で大きく、最後に狙い点へ収束する
+function ballPos(b, t) {
+  const ease = t * t * 0.45 + t * 0.55;
+  const bend = Math.sin(Math.PI * Math.min(t, 1)) * Math.min(t, 1);
+  return {
+    x: RELEASE.x + (b.tx - RELEASE.x) * ease + b.type.bx * bend,
+    y: RELEASE.y + (b.ty - RELEASE.y) * ease + b.type.by * bend,
+    r: 3 + 11 * t * t,
+  };
+}
+
+// ---- 打撃 ----
+function swing() {
+  if (g.phase !== 'pitch' || !batting() || ball.swung !== null) return;
+  const now = performance.now();
+  ball.swingAt = now;
+  const err = (now - ball.start) / ball.type.time - 1;     // マイナスは早すぎ、プラスは振り遅れ
+  const dx = ball.tx - cursor.x;
+  const dy = ball.ty - cursor.y;
+  ball.swung = { err: err * ball.type.time, dist: Math.hypot(dx, dy), dy };
+}
+
+function judgeContact(timingMs, dist, dy) {
+  const t = Math.abs(timingMs);
+  if (t > 110 || dist > 48) return 'miss';
+  const q = (1 - t / 110) * 0.5 + (1 - dist / 48) * 0.5;  // 当たりの良さ 0〜1
+  if (t > 80 || q < 0.25) return 'foul';
+  const roll = q + rand(-0.18, 0.18);
+  if (roll > 0.78) return dy > 22 ? 'double' : 'homer';
+  if (roll > 0.69) return Math.random() < 0.15 ? 'triple' : 'double';
+  if (roll > 0.48) return 'single';
+  return dy < 0 ? 'flyout' : 'groundout';
+}
+
+// ---- CPU打者 ----
+function cpuBatter() {
+  const strike = inZone(ball.tx, ball.ty);
+  const swings = Math.random() < (strike ? 0.72 : 0.24);
+  if (!swings) return null;
+  // 真ん中ほど打たれやすく、直前と同じ球種は読まれやすい
+  const center = Math.hypot(ball.tx - 400, ball.ty - 445);
+  // error が大きいほどミートがずれる
+  let error = strike ? 68 : 90;
+  error -= Math.max(0, 40 - center) * 0.35;
+  error += ball.type === g.lastType ? -8 : 5;
+  return judgeContact(rand(-2.2, 2.2) * error, rand(0, error * 1.3), rand(-30, 30));
+}
+
+// ---- 判定 ----
+function arrive() {
+  g.phase = 'result';
+  const b = ball;
+  let result;
+  if (batting()) {
+    result = b.swung ? judgeContact(b.swung.err, b.swung.dist, b.swung.dy)
+                     : (inZone(b.tx, b.ty) ? 'called' : 'ball');
+  } else {
+    // 画面の更新が飛んで未判断のままなら、ここで判断する
+    if (b.result === undefined) b.result = cpuBatter();
+    result = b.result ?? (inZone(b.tx, b.ty) ? 'called' : 'ball');
+    g.lastType = b.type;
+  }
+  resolve(result, b);
+}
+
+function resolve(result, b) {
+  const info = `${b.type.name} ${Math.round(b.type.kmh + rand(-4, 4))}km/h`;
+  const hitBases = { single: 1, double: 2, triple: 3, homer: 4 }[result];
+  let text, sub = info;
+
+  if (result === 'ball') {
+    g.balls++;
+    text = 'ボール';
+    if (g.balls === 4) { walk(); text = 'フォアボール'; endAtBat(); }
+  } else if (result === 'called' || result === 'miss') {
+    g.strikes++;
+    text = result === 'miss' ? '空振り！' : 'ストライク';
+    if (g.strikes === 3) { g.outs++; text = '三振！'; endAtBat(); }
+  } else if (result === 'foul') {
+    if (g.strikes < 2) g.strikes++;
+    text = 'ファウル';
+    startHitAnim(result);
+  } else if (hitBases) {
+    const runs = advance(hitBases);
+    g.hits[g.half]++;
+    text = ['', 'ヒット！', 'ツーベース！', 'スリーベース！', 'ホームラン！！'][hitBases];
+    if (runs) sub = `${runs}点追加！`;
+    startHitAnim(result);
+    endAtBat();
+  } else {
+    g.outs++;
+    text = result === 'flyout' ? 'フライアウト' : 'ゴロアウト';
+    startHitAnim(result);
+    endAtBat();
+  }
+
+  const wait = hitBases === 4 ? 2400 : 1400;
+  say(text, sub, wait);
+
+  // サヨナラ
+  if (g.half === 1 && g.inning >= INNINGS && g.score[1] > g.score[0]) {
+    later(gameOver, wait);
+  } else if (g.outs >= 3) {
+    later(changeSides, wait);
+  } else {
+    later(readyPitch, wait);
+  }
+}
+
+function endAtBat() { g.balls = g.strikes = 0; }
+
+function addRuns(n) {
+  g.score[g.half] += n;
+  g.line[g.half][g.inning - 1] += n;
+}
+
+function walk() {
+  const [a, b, c] = g.bases;
+  if (a && b && c) addRuns(1);
+  g.bases = [true, b || a, c || (a && b)];
+}
+
+function advance(n) {
+  let runs = 0;
+  const next = [false, false, false];
+  g.bases.forEach((on, i) => {
+    if (!on) return;
+    if (i + n >= 3) runs++; else next[i + n] = true;
+  });
+  if (n === 4) runs++; else next[n - 1] = true;
+  g.bases = next;
+  addRuns(runs);
+  return runs;
+}
+
+function changeSides() {
+  ball = null;
+  hitAnim = null;
+  const last = g.inning >= INNINGS;
+  // 最終回の表が終わって後攻がリードしていれば試合終了
+  if (g.half === 0 && last && g.score[1] > g.score[0]) return gameOver();
+  if (g.half === 1 && last) return gameOver();
+  if (g.half === 1) g.inning++;
+  g.half = 1 - g.half;
+  startHalf();
+}
+
+function gameOver() {
+  clearTimeout(timer);
+  g.phase = 'over';
+  ball = null;
+  hitAnim = null;
+  message.until = 0;
+  renderControls();
+}
+
+function startHitAnim(result) {
+  const side = Math.random() < 0.5 ? -1 : 1;
+  const target = {
+    foul:      [400 + side * 460, 220],
+    single:    [400 + rand(-220, 220), 250],
+    double:    [400 + side * rand(180, 300), 195],
+    triple:    [400 + side * rand(250, 320), 180],
+    homer:     [400 + rand(-220, 220), 40],
+    flyout:    [400 + rand(-200, 200), 220],
+    groundout: [400 + rand(-150, 150), 290],
+  }[result];
+  const arc = { homer: 200, flyout: 220, groundout: 0, single: 60, double: 100, triple: 90, foul: 150 }[result];
+  hitAnim = { x: ball.tx, y: ball.ty, to: target, arc, start: performance.now() };
+  ball.hidden = true;
+}
+
+// ---- 描画 ----
+function poly(points, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.fill();
+}
+
+function circle(x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function text(str, x, y, size, color = '#fff', align = 'center') {
+  ctx.font = `bold ${size}px "Hiragino Kaku Gothic ProN", sans-serif`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+function drawField() {
+  const sky = ctx.createLinearGradient(0, 0, 0, 200);
+  sky.addColorStop(0, '#3b82c4');
+  sky.addColorStop(1, '#a8d8f0');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, 800, 200);
+  // 観客席とフェンス
+  ctx.fillStyle = '#445566';
+  ctx.fillRect(0, 120, 800, 70);
+  const crowd = ['#e66', '#fd6', '#6cf', '#fff', '#9e8'];
+  for (let i = 0; i < 400; i++) circle((i * 97) % 800, 126 + (i * 37) % 56, 3, crowd[i % 5]);
+  ctx.fillStyle = '#14532d';
+  ctx.fillRect(0, 190, 800, 30);
+  // 芝と土
+  ctx.fillStyle = '#3f9b45';
+  ctx.fillRect(0, 220, 800, 380);
+  poly([[400, 245], [640, 340], [400, 600], [160, 340]], '#c68e56');
+  poly([[400, 270], [560, 340], [400, 450], [240, 340]], '#4bab50');
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, 260); ctx.lineTo(400, 540); ctx.lineTo(800, 260);
+  ctx.stroke();
+  // マウンドとホーム周り
+  ctx.fillStyle = '#c68e56';
+  ctx.beginPath(); ctx.ellipse(400, 305, 55, 16, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(400, 548, 190, 62, 0, 0, Math.PI * 2); ctx.fill();
+  poly([[375, 535], [425, 535], [425, 548], [400, 562], [375, 548]], '#fff');
+}
+
+function drawPitcher(now) {
+  const throwing = g.phase === 'pitch' && now - ball.start < 250;
+  ctx.fillStyle = batting() ? '#c0392b' : '#2463b0';
+  ctx.fillRect(388, 255, 24, 30);
+  ctx.fillStyle = '#eee';
+  ctx.fillRect(389, 285, 8, 20);
+  ctx.fillRect(403, 285, 8, 20);
+  circle(400, 245, 10, '#f0c8a0');
+  ctx.strokeStyle = '#f0c8a0';
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.moveTo(410, 262);
+  ctx.lineTo(throwing ? 404 : 428, throwing ? 285 : 240);
+  ctx.stroke();
+}
+
+function drawBatter(now) {
+  const x = 270;
+  ctx.fillStyle = batting() ? '#2463b0' : '#c0392b';
+  ctx.fillRect(x - 22, 395, 46, 80);
+  ctx.fillStyle = '#ddd';
+  ctx.fillRect(x - 22, 475, 17, 70);
+  ctx.fillRect(x + 7, 475, 17, 70);
+  circle(x + 2, 372, 22, '#f0c8a0');
+  circle(x + 2, 362, 21, '#222');
+
+  let s = 0;
+  const swingStart = ball && (batting() ? ball.swingAt : ball.cpuSwingAt);
+  if (swingStart) s = Math.min((now - swingStart) / 160, 1);
+  const angle = -2.0 + s * 2.5;
+  ctx.strokeStyle = '#8b5a2b';
+  ctx.lineWidth = 11;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(x + 20, 420);
+  ctx.lineTo(x + 20 + Math.cos(angle) * 105, 420 + Math.sin(angle) * 80);
+  ctx.stroke();
+  ctx.lineCap = 'butt';
+}
+
+function drawBall(x, y, r) {
+  circle(x, y, r, '#fff');
+  ctx.strokeStyle = '#d33';
+  ctx.lineWidth = Math.max(1, r / 7);
+  ctx.beginPath(); ctx.arc(x - r, y, r * 0.9, -0.7, 0.7); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x + r, y, r * 0.9, Math.PI - 0.7, Math.PI + 0.7); ctx.stroke();
+}
+
+function drawZone() {
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(ZONE.x, ZONE.y, ZONE.w, ZONE.h);
+  if (g.phase === 'over' || g.phase === 'title') return;
+  if (batting()) {
+    ctx.strokeStyle = '#ffe14d';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.ellipse(cursor.x, cursor.y, 32, 22, 0, 0, Math.PI * 2); ctx.stroke();
+    circle(cursor.x, cursor.y, 4, '#ffe14d');
+  } else if (g.phase === 'aim') {
+    ctx.strokeStyle = '#ff5a4d';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(cursor.x, cursor.y, 14, 0, Math.PI * 2);
+    ctx.moveTo(cursor.x - 22, cursor.y); ctx.lineTo(cursor.x + 22, cursor.y);
+    ctx.moveTo(cursor.x, cursor.y - 22); ctx.lineTo(cursor.x, cursor.y + 22);
+    ctx.stroke();
+  }
+}
+
+function drawScoreboard() {
+  ctx.fillStyle = 'rgba(10,20,30,0.88)';
+  ctx.fillRect(10, 10, 360, 98);
+  for (let i = 0; i < INNINGS; i++) text(i + 1, 130 + i * 46, 28, 15, '#9ab');
+  text('R', 290, 28, 15, '#ffd668');
+  text('H', 338, 28, 15, '#9ab');
+  ['あなた', 'CPU'].forEach((name, h) => {
+    const y = 56 + h * 32;
+    text((g.half === h ? '▶ ' : '　') + name, 18, y, 17, '#fff', 'left');
+    for (let i = 0; i < INNINGS; i++) text(g.line[h][i] ?? '-', 130 + i * 46, y, 18);
+    text(g.score[h], 290, y, 22, '#ffd668');
+    text(g.hits[h], 338, y, 18);
+  });
+
+  ctx.fillStyle = 'rgba(10,20,30,0.88)';
+  ctx.fillRect(610, 10, 180, 98);
+  [['B', g.balls, 3, '#4c6'], ['S', g.strikes, 2, '#fc3'], ['O', g.outs, 2, '#f55']]
+    .forEach(([label, n, max, color], row) => {
+      const y = 31 + row * 28;
+      text(label, 628, y, 18);
+      for (let i = 0; i < max; i++) circle(650 + i * 19, y, 7, i < n ? color : '#334');
+    });
+  [[762, 58], [740, 36], [718, 58]].forEach(([x, y], i) => {
+    poly([[x, y - 13], [x + 13, y], [x, y + 13], [x - 13, y]], g.bases[i] ? '#ffd668' : '#456');
+  });
+}
+
+function drawOverlay(now) {
+  if (g.phase === 'title' || g.phase === 'over') {
+    ctx.fillStyle = 'rgba(0,0,0,0.65)';
+    ctx.fillRect(0, 0, 800, 600);
+    if (g.phase === 'title') {
+      text('3回勝負！野球ゲーム', 400, 210, 48, '#ffd668');
+      text('表はバッティング、裏はピッチング', 400, 290, 22);
+      text('クリックでプレイボール', 400, 380, 26);
+    } else {
+      const [you, cpu] = g.score;
+      text('試合終了', 400, 180, 36);
+      text(you > cpu ? 'あなたの勝ち！' : you < cpu ? '負け…' : '引き分け', 400, 260, 56, '#ffd668');
+      text(`あなた ${you} - ${cpu} CPU`, 400, 345, 30);
+      text('クリックでもう一度', 400, 430, 24);
+    }
+    return;
+  }
+  if (now < message.until) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 128, 800, 88);
+    text(message.text, 400, 160, 40, '#ffd668');
+    text(message.sub, 400, 198, 18);
+  } else if (g.phase === 'aim') {
+    text(`${PITCHES[selected].name}：投げたい場所をクリック`, 400, 580, 20);
+  }
+}
+
+function frame(now) {
+  now = performance.now();
+  // CPU打者のスイング演出
+  if (g.phase === 'pitch') {
+    const t = (now - ball.start) / ball.type.time;
+    if (!batting() && ball.result === undefined && t >= 0.9) {
+      ball.result = cpuBatter();
+      if (ball.result) ball.cpuSwingAt = now;
+    }
+    // 振り遅れを受け付けるため、少し通過してから判定する
+    if (t >= 1.15 || (ball.swung && t >= 1)) arrive();
+  }
+
+  drawField();
+  drawPitcher(now);
+  drawBatter(now);
+  drawZone();
+
+  if (ball && !ball.hidden) {
+    const t = Math.min((now - ball.start) / ball.type.time, 1);
+    const p = ballPos(ball, t);
+    drawBall(p.x, p.y, p.r);
+  }
+  if (hitAnim) {
+    const t = Math.min((now - hitAnim.start) / 1100, 1);
+    const x = hitAnim.x + (hitAnim.to[0] - hitAnim.x) * t;
+    const y = hitAnim.y + (hitAnim.to[1] - hitAnim.y) * t - Math.sin(Math.PI * t) * hitAnim.arc;
+    drawBall(x, y, 14 - 10 * t);
+  }
+
+  drawScoreboard();
+  drawOverlay(now);
+  requestAnimationFrame(frame);
+}
+
+// ---- 操作 ----
+function renderControls() {
+  controls.innerHTML = '';
+  if (g.phase === 'title' || g.phase === 'over' || batting()) return;
+  PITCHES.forEach((p, i) => {
+    const btn = document.createElement('button');
+    btn.textContent = `${i + 1}. ${p.name}`;
+    btn.className = i === selected ? 'on' : '';
+    btn.onclick = () => { selected = i; renderControls(); };
+    controls.appendChild(btn);
+  });
+}
+
+function moveCursor(e) {
+  const r = canvas.getBoundingClientRect();
+  cursor.x = Math.max(ZONE.x - 50, Math.min(ZONE.x + ZONE.w + 50, (e.clientX - r.left) * 800 / r.width));
+  cursor.y = Math.max(ZONE.y - 50, Math.min(ZONE.y + ZONE.h + 45, (e.clientY - r.top) * 600 / r.height));
+}
+
+canvas.addEventListener('pointermove', moveCursor);
+canvas.addEventListener('pointerdown', e => {
+  moveCursor(e);
+  if (g.phase === 'title' || g.phase === 'over') startGame();
+  else if (g.phase === 'aim') throwBall(selected, cursor.x, cursor.y);
+  else swing();
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (!e.repeat) swing();
+  }
+  const n = Number(e.key) - 1;
+  if (PITCHES[n]) { selected = n; renderControls(); }
+});
+
+newGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
+</xmp>
+    </div>
+
+    <div>
+        <h2>参照したもの</h2>
+        <ul>
+            <li>Claude Codeにお願いして作った（バイブコーディング）</li>
+            <li><a href="https://threejs.org/" target="_blank">Three.js</a>（3D版の描画。cdn.jsdelivr.netから読み込み）</li>
+        </ul>
+    </div>
+
+    <div><a href="./index.html">一覧に戻る</a></div>
+</body>
+</html>

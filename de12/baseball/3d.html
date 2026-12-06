@@ -1,0 +1,1796 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3回勝負！野球ゲーム 3D</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; padding: 10px;
+    background: #10202f; color: #fff;
+    font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+  }
+  #stage { position: relative; width: min(800px, 100%, calc((100vh - 110px) * 4 / 3)); aspect-ratio: 4 / 3; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 10px; }
+  #game { touch-action: none; cursor: crosshair; }
+  #controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; min-height: 42px; }
+  button {
+    font: inherit; font-weight: bold; padding: 8px 18px; border: 2px solid #567;
+    border-radius: 8px; background: #1d3347; color: #fff; cursor: pointer;
+  }
+  button.on { background: #e8a91c; border-color: #ffd668; color: #222; }
+  p { margin: 0; font-size: 13px; color: #aac; text-align: center; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="scene" width="800" height="600"></canvas>
+  <canvas id="game" width="800" height="600"></canvas>
+</div>
+<div id="controls"></div>
+<p>打つ：水色の点（矢印があればその先）にカーソルを合わせてクリック／投げる：1〜3キーで球種を選んでクリック<br>打席の左右：R・Lキー</p>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const controls = document.getElementById('controls');
+
+const INNINGS = 3;
+// 現実の野球の割合。打席の結果は NPB 2025年（全12球団）、選球と打球の内訳は MLB 2024年の平均を目安にする
+const REAL = {
+  zone: 0.478,                              // CPU投手がゾーンを狙う確率（制球の乱れ込みで実際は約49.5%）
+  swingIn: 0.678, swingOut: 0.305,         // ゾーン内・外の球を振る確率
+  contactIn: 0.873, contactOut: 0.625,       // 振ったとき当たる確率
+  foul: 0.55,                              // 当たったうちファウルになる割合
+  hbp: 0.0024,                             // 1球ごとの死球の確率（打席の約0.93%）
+  error: 0.019,                            // インプレーの打球で失策が出る確率
+  // 打球の内訳：ゴロ・ライナー・フライ・内野の高いフライ（la は角度、ev は速度 m/s の平均とばらつき）
+  batted: [
+    { share: 0.427, la: [-22, 9],  ev: [36, 7] },
+    { share: 0.237, la: [10, 24],  ev: [37, 5] },
+    { share: 0.264, la: [25, 46],  ev: [36.45, 5] },
+    { share: 0.072, la: [52, 75],  ev: [30, 5] },
+  ],
+  pull: 0.387, center: 0.367,              // 引っぱり・センター方向（残りは流し打ち）
+};
+const ZONE = { x: 340, y: 380, w: 120, h: 130 };
+// dx, dy は変化量。arc は途中の軌道のふくらみ [右, 上]（m）、spin は見た目の回転 [縦, 横]（1コマの角度）
+const PITCHES = [
+  { name: 'ストレート', time: 750,  dx: 0,   dy: 0,   kmh: 148, wild: 14, arc: [0, 0.03],    spin: [-0.65, 0] },     // 低く真っすぐ、強い逆回転
+  { name: 'カーブ',     time: 1050, dx: -34, dy: 32, kmh: 112, wild: 20, arc: [0.2, 0.62],  spin: [0.36, 0.2] },    // 一度浮いてから大きな弧、斜めの順回転
+  { name: 'フォーク',   time: 880,  dx: 0,   dy: 38, kmh: 132, wild: 24, arc: [0, 0.36],    spin: [0.04, 0.015] },  // 山なり気味に沈む、ほぼ無回転
+];
+
+let g;               // 試合の状態
+let ball = null;     // 投球中のボール
+let hitAnim = null;  // 打球の演出
+let fadeInFrom = -1e9;      // 打席の画面へ戻ったときのフェード開始時刻
+const CUT = 180;            // 打ってから追尾カメラに切り替わるまで（ミリ秒）
+const FADE = 160;
+let cursor = { x: 400, y: 445 };
+let selected = 0;
+let hand = 1;        // プレイヤーの打席：1 は右打ち、-1 は左打ち
+let message = { text: '', sub: '', until: 0 };
+let timer = null;
+
+function newGame() {
+  g = {
+    phase: 'title', inning: 1, half: 0, balls: 0, strikes: 0, outs: 0,
+    bases: [false, false, false], score: [0, 0], hits: [0, 0],
+    line: [[], []],
+  };
+}
+
+const batting = () => g.half === 0;  // 表はプレイヤーの攻撃
+const batSide = () => batting() ? hand : 1;  // CPUは右打ち
+const rand = (a, b) => a + Math.random() * (b - a);
+const inZone = (x, y) =>
+  x >= ZONE.x - 6 && x <= ZONE.x + ZONE.w + 6 && y >= ZONE.y - 6 && y <= ZONE.y + ZONE.h + 6;
+
+function later(fn, ms) { clearTimeout(timer); timer = setTimeout(fn, ms); }
+
+function say(text, sub = '', ms = 1300) {
+  message = { text, sub, until: performance.now() + ms };
+}
+
+function startGame() {
+  newGame();
+  startHalf();
+}
+
+function startHalf() {
+  g.balls = g.strikes = g.outs = 0;
+  g.bases = [false, false, false];
+  g.line[g.half][g.inning - 1] = 0;
+  say(`${g.inning}回${g.half ? 'ウラ' : 'オモテ'}`, batting() ? 'あなたの攻撃！' : 'あなたが投げます', 1600);
+  g.phase = 'wait';
+  renderControls();
+  later(readyPitch, 1700);
+}
+
+function readyPitch() {
+  ball = null;
+  clearHit();
+  if (batting()) {
+    g.phase = 'wait';
+    later(cpuPitch, rand(500, 1200));
+  } else {
+    g.phase = 'aim';
+  }
+}
+
+function clearHit() {
+  if (hitAnim) fadeInFrom = performance.now();
+  hitAnim = null;
+}
+
+// 打った瞬間は実際の速さで見せて、守備と走塁は早送りする
+const SLOW_UNTIL = 500, FAST = 2.3;
+const playTime = real => real <= SLOW_UNTIL ? real : SLOW_UNTIL + (real - SLOW_UNTIL) * FAST;   // 実時間 → プレーの時間
+const realTime = play => play <= SLOW_UNTIL ? play : SLOW_UNTIL + (play - SLOW_UNTIL) / FAST;   // その逆
+
+// 画面の暗さ（0〜1）。打った直後と打席に戻るときに暗転する
+function fadeAlpha(now) {
+  if (hitAnim) {
+    const e = now - hitAnim.start;
+    let a = e < CUT ? (e - (CUT - 140)) / 140 : 1 - (e - CUT) / FADE;
+    if (hitAnim.leave) a = Math.max(a, 1 - (hitAnim.leave - now) / FADE);
+    return Math.max(0, Math.min(a, 1));
+  }
+  return Math.max(0, 1 - (now - fadeInFrom) / FADE);
+}
+
+// ---- 投球 ----
+function throwBall(type, tx, ty) {
+  const p = PITCHES[type];
+  ball = {
+    type: p,
+    tx: tx + rand(-p.wild, p.wild),
+    ty: ty + rand(-p.wild, p.wild),
+    start: performance.now(),
+    swung: null,
+    swingAt: null,
+    hbp: Math.random() < REAL.hbp,      // 手元が狂って打者に当たる球
+  };
+  if (ball.hbp) { ball.tx = 400 - batSide() * 165; ball.ty = rand(390, 460); }
+  g.phase = 'pitch';
+}
+
+function cpuPitch() {
+  const r = Math.random();
+  const type = r < 0.5 ? 0 : r < 0.75 ? 1 : 2;
+  // ボールが先行するとストライクを取りにいき、追い込むと外して誘う
+  const lean = g.balls === 3 ? 0.24 : g.balls === 2 ? 0.1 : g.strikes === 2 ? -0.14 : 0;
+  const strike = Math.random() < REAL.zone + lean;
+  let tx = rand(ZONE.x + 10, ZONE.x + ZONE.w - 10);
+  let ty = rand(ZONE.y + 10, ZONE.y + ZONE.h - 10);
+  if (!strike) {
+    if (Math.random() < 0.5) tx = Math.random() < 0.5 ? ZONE.x - 40 : ZONE.x + ZONE.w + 40;
+    else ty = Math.random() < 0.5 ? ZONE.y - 40 : ZONE.y + ZONE.h + 35;
+  }
+  throwBall(type, tx, ty);
+}
+
+// ---- 打撃 ----
+function swing() {
+  if (g.phase !== 'pitch' || !batting() || ball.swung !== null) return;
+  const now = performance.now();
+  ball.swingAt = now;
+  const err = (now - ball.start) / ball.type.time - 1;     // マイナスは早すぎ、プラスは振り遅れ
+  const dx = ball.tx - cursor.x;
+  const dy = ball.ty - cursor.y;
+  ball.swung = { err: err * ball.type.time, dist: Math.hypot(dx, dy), dy };
+}
+
+// 正規分布の乱数
+const gauss = (sd = 1) => sd * Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
+
+// バットとボールの当たり方から、打球の速度・角度・方向を決める。当たらなければ 'miss'
+// timingMs: マイナスは早い、dist: 芯からの距離、dy: ボールがカーソルより下ならプラス
+function judgeContact(timingMs, dist, dy, side = batSide()) {
+  const t = Math.abs(timingMs);
+  if (t > 100 || dist > 36) return 'miss';
+  const quality = Math.max(0, 1 - (dist / 28) ** 2 * 0.75 - (t / 80) ** 2 * 0.55);
+  // 現実の割合に合わせて、当たったつもりでも空振りやファウルになる。芯でとらえるほど起きにくい
+  if (Math.random() < 0.03 + 0.5 * (1 - quality)) return 'miss';
+  if (Math.random() < 0.22 + 0.45 * (1 - quality)) { ball.contact = foulContact(); return 'play'; }
+  const ev = Math.max(10, 15 + 30 * quality + gauss(2.8));          // 打球速度 m/s（最高 約170km/h）
+  const la = Math.max(-40, Math.min(75, 12 - dy * 1.9 + gauss(13)));  // 打ち出し角
+  // 早いと引っぱり（右打ちはレフト方向）、遅いと流し打ち
+  let spray = side * timingMs * 0.62 + gauss(11);
+  if (t > 75 || dist > 30) spray = (Math.sign(spray) || 1) * rand(50, 78);   // かすった当たりはファウル
+  ball.contact = { ev, la, spray: Math.max(-80, Math.min(80, spray)) };
+  return 'play';
+}
+
+// ---- CPU打者 ----
+// 実際の打球の内訳から、フェアの打球をひとつ作る
+function fairContact(side) {
+  let r = Math.random(), type = REAL.batted[0];
+  for (const t of REAL.batted) { type = t; if ((r -= t.share) < 0) break; }
+  const d = Math.random();
+  const spray = d < REAL.pull ? -side * rand(15, 45) : d < REAL.pull + REAL.center ? rand(-15, 15) : side * rand(15, 45);
+  return { ev: Math.max(12, Math.min(48, type.ev[0] + gauss(type.ev[1]))), la: rand(...type.la), spray };
+}
+const foulContact = () => ({
+  ev: Math.max(12, 29 + gauss(7)),
+  la: Math.max(-35, Math.min(75, 25 + gauss(28))),
+  spray: (Math.random() < 0.5 ? -1 : 1) * rand(46, 80),
+});
+
+function cpuBatter() {
+  if (ball.hbp) return null;
+  const strike = inZone(ball.tx, ball.ty);
+  // カウントで打ち気が変わる：初球と3ボール0ストライクは見送りがち、追い込まれると振る
+  let swingRate = strike ? REAL.swingIn : REAL.swingOut;
+  const two = g.strikes === 2;
+  if (g.balls === 0 && g.strikes === 0) swingRate *= 0.62;
+  else if (g.balls === 3 && g.strikes === 0) swingRate *= 0.2;
+  else if (two) swingRate += strike ? 0.22 : 0.07;
+  else swingRate += 0.03;
+  if (Math.random() >= swingRate) return null;
+  // 真ん中の球と、直前と同じ球種は当てやすい（平均すると現実の割合になる）
+  const center = Math.hypot(ball.tx - 400, ball.ty - 445);
+  let bonus = strike ? (48 - center) * 0.002 : 0;
+  bonus += ball.type === g.lastType ? 0.04 : -0.02;
+  if (two) bonus += 0.03;                  // 追い込まれたら当てにいく
+  if (Math.random() >= (strike ? REAL.contactIn : REAL.contactOut) + bonus) return 'miss';
+  ball.contact = Math.random() < REAL.foul + (two ? 0.04 : 0) ? foulContact() : fairContact(1);
+  return 'play';
+}
+
+// ---- 判定 ----
+function arrive() {
+  g.phase = 'result';
+  const b = ball;
+  let result;
+  const taken = b.hbp ? 'hbp' : inZone(b.tx, b.ty) ? 'called' : 'ball';
+  if (batting()) {
+    result = b.swung ? judgeContact(b.swung.err, b.swung.dist, b.swung.dy) : taken;
+  } else {
+    // 画面の更新が飛んで未判断のままなら、ここで判断する
+    if (b.result === undefined) b.result = cpuBatter();
+    result = b.result ?? taken;
+    g.lastType = b.type;
+  }
+  resolve(result, b);
+}
+
+function resolve(result, b) {
+  const info = `${b.type.name} ${Math.round(b.type.kmh + rand(-4, 4))}km/h`;
+  if (result !== 'play') return settle(result, info);
+
+  // 打球はまず物理演算と守備の動きを見せて、終わってから結果を出す
+  message.until = 0;
+  startHitAnim(b.contact);
+  const speed = `打球速度 ${Math.round(hitAnim.ev * 3.6)}km/h　角度 ${Math.round(hitAnim.la)}°`;
+  later(() => settle(hitAnim.result, speed), realTime(hitAnim.end));
+}
+
+// 結果をカウント・得点・塁に反映して表示する
+function settle(result, info) {
+  let text, sub = info;
+
+  if (result === 'hbp') {
+    walk(); text = '死球'; endAtBat();
+  } else if (result === 'ball') {
+    g.balls++;
+    text = 'ボール';
+    if (g.balls === 4) { walk(); text = 'フォアボール'; endAtBat(); }
+  } else if (result === 'called' || result === 'miss') {
+    g.strikes++;
+    text = result === 'miss' ? '空振り！' : 'ストライク';
+    if (g.strikes === 3) { g.outs++; text = '三振！'; endAtBat(); }
+  } else if (result === 'foul') {
+    if (g.strikes < 2) g.strikes++;
+    text = 'ファウル';
+  } else {                       // 走り終わった状況をそのまま反映する
+    const o = hitAnim.outcome;
+    g.bases = [...o.bases];
+    g.outs += o.outs;
+    if (o.hit) g.hits[g.half]++;
+    addRuns(o.runs);
+    text = o.text;
+    sub = o.sub || info;
+    endAtBat();
+  }
+
+  const wait = result === 'homer' ? 1700 : 1300;
+  say(text, sub, wait);
+  if (hitAnim) hitAnim.leave = performance.now() + wait;   // 打席に戻る直前に暗くする
+
+  // サヨナラ
+  if (g.half === 1 && g.inning >= INNINGS && g.score[1] > g.score[0]) {
+    later(gameOver, wait);
+  } else if (g.outs >= 3) {
+    later(changeSides, wait);
+  } else {
+    later(readyPitch, wait);
+  }
+}
+
+function endAtBat() { g.balls = g.strikes = 0; }
+
+function addRuns(n) {
+  g.score[g.half] += n;
+  g.line[g.half][g.inning - 1] += n;
+}
+
+function walk() {
+  const [a, b, c] = g.bases;
+  if (a && b && c) addRuns(1);
+  g.bases = [true, b || a, c || (a && b)];
+}
+
+function changeSides() {
+  ball = null;
+  clearHit();
+  const last = g.inning >= INNINGS;
+  // 最終回の表が終わって後攻がリードしていれば試合終了
+  if (g.half === 0 && last && g.score[1] > g.score[0]) return gameOver();
+  if (g.half === 1 && last) return gameOver();
+  if (g.half === 1) g.inning++;
+  g.half = 1 - g.half;
+  startHalf();
+}
+
+function gameOver() {
+  clearTimeout(timer);
+  g.phase = 'over';
+  ball = null;
+  clearHit();
+  message.until = 0;
+  renderControls();
+}
+
+// ---- 打球の物理演算・守備・走塁（単位はメートルと秒、ホームが原点、-z がセンター方向） ----
+// 野手の守備位置：一塁、二塁、遊撃、三塁、左翼、中堅、右翼
+const FIELD_POS = [[19, -25], [10, -36], [-10, -36], [-19, -25], [-39, -70], [0, -85], [39, -70]];
+const PITCHER_POS = [0, -18.44];
+const CATCHER_POS = [0, 1.1];
+// 塁の番号は 0=打席、1〜3=各塁、4=生還
+const BASE_FIELD = [null, [19.4, -19.4], [0, -38.8], [-19.4, -19.4], [0, -0.3]];         // 野手が入る場所
+const BASE_RUN = [[0.7, -0.4], [18.4, -20], [0.9, -38], [-18.4, -20], [-0.7, -0.4]];     // 走者が立つ場所
+
+const PHYS = {
+  g: 9.81,
+  drag: 0.0058,      // 空気抵抗（硬球の抗力係数 約0.33）
+  lift: 0.0026,      // バックスピンによる揚力
+  bounce: 0.48,      // 人工芝の反発
+  grip: 0.72,        // バウンドで残る横方向の速さ
+  roll: 3.2,         // 転がり摩擦による減速（m/s²）
+  wall: 0.35,        // フェンスの反発
+  radius: 0.037,     // 硬球の半径
+};
+
+const clamp01 = u => Math.max(0, Math.min(u, 1));
+const lerp2 = (a, b, u) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+const dist2 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const ease = u => { const c = clamp01(u); return c * c * (3 - 2 * c); };
+const homeOf = who => who === 'pitcher' ? PITCHER_POS : who === 'catcher' ? CATCHER_POS : FIELD_POS[who];
+
+// 打球を 1/240 秒刻みで計算する。ev: 打球速度(m/s)、la: 打ち出し角(度)、spray: 左右の角度(度、右がプラス)
+function simulateBall(from, ev, la, spray) {
+  const v0 = la * Math.PI / 180, a0 = spray * Math.PI / 180;
+  let x = from.x, y = Math.max(from.y, 0.4), z = from.z;
+  let vx = Math.sin(a0) * Math.cos(v0) * ev, vy = Math.sin(v0) * ev, vz = -Math.cos(a0) * Math.cos(v0) * ev;
+  const spin = Math.max(-0.5, Math.min(1, la / 22));   // ゴロはトップスピン、飛球はバックスピン
+  const foul = Math.abs(spray) > 45;
+  const info = { samples: [], foul, bounceT: null, wallT: null, homerT: null, entitledT: null, apex: y };
+  const dt = 1 / 240;
+  for (let i = 0; i <= 240 * 12; i++) {
+    const t = i * dt;
+    if (i % 4 === 0) info.samples.push({ t: t * 1000, x, y, z });
+    const speed = Math.hypot(vx, vy, vz), flat = Math.hypot(vx, vz);
+    const rolling = y <= PHYS.radius + 0.001 && Math.abs(vy) < 0.01;
+    if (rolling) {                                   // 地面を転がる
+      const next = Math.max(0, flat - (PHYS.roll + PHYS.drag * flat * flat) * dt);
+      if (flat > 0) { vx *= next / flat; vz *= next / flat; }
+      if (next < 0.25) break;
+    } else {                                         // 空中：重力、空気抵抗、揚力
+      const lift = PHYS.lift * spin * speed;
+      const ax = -PHYS.drag * speed * vx - (flat ? lift * vy * vx / flat : 0);
+      const ay = -PHYS.g - PHYS.drag * speed * vy + lift * flat;
+      const az = -PHYS.drag * speed * vz - (flat ? lift * vy * vz / flat : 0);
+      vx += ax * dt; vy += ay * dt; vz += az * dt;
+    }
+    x += vx * dt; y += vy * dt; z += vz * dt;
+    info.apex = Math.max(info.apex, y);
+    if (y < PHYS.radius && info.homerT === null && info.entitledT === null) {   // バウンド
+      y = PHYS.radius;
+      info.bounceT ??= t * 1000;
+      if (vy < -1.2) { vy = -vy * PHYS.bounce; vx *= PHYS.grip; vz *= PHYS.grip; }
+      else vy = 0;
+    }
+    const r = Math.hypot(x, z), angle = Math.atan2(x, -z);
+    if (!foul && info.homerT === null && info.entitledT === null && z < 0 && r >= fenceR(angle) - 0.3) {
+      if (y > WALL_H) {                              // フェンス越え
+        if (info.bounceT === null) info.homerT = t * 1000;
+        else info.entitledT = t * 1000;              // 一度弾んでから入ったらエンタイトルツーベース
+      } else {                                         // フェンスに当たって跳ね返る
+        const nx = x / r, nz = z / r, out = vx * nx + vz * nz;
+        if (out > 0) {
+          const tx = vx - out * nx, tz = vz - out * nz;
+          vx = tx * 0.7 - out * PHYS.wall * nx; vz = tz * 0.7 - out * PHYS.wall * nz;
+          if (info.bounceT === null) info.wallDirect = true;
+          info.wallT ??= t * 1000;
+          x = nx * (fenceR(angle) - 0.35); z = nz * (fenceR(angle) - 0.35);
+        }
+      }
+    }
+    if ((info.homerT ?? info.entitledT) !== null && y < WALL_H + 0.8 + Math.max(0, r - fenceR(angle)) * 0.62 && vy < 0) break;  // スタンドに落ちた
+    if (foul && (z > 15 || Math.abs(x) > (z > -14 ? 40 - (z + 14) * 0.9 : 40 + (-14 - z) * 0.54))) break;  // ファウルゾーンの客席
+  }
+  info.end = info.samples[info.samples.length - 1];
+  info.duration = info.end.t;
+  return info;
+}
+
+function sampleAt(samples, t) {
+  const step = 1000 / 60, i = Math.max(0, Math.min(Math.floor(t / step), samples.length - 1));
+  const a = samples[i], b = samples[Math.min(i + 1, samples.length - 1)], u = clamp01((t - a.t) / step);
+  return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: a.z + (b.z - a.z) * u };
+}
+
+// ---- 足と肩の速さ ----
+// 守備と走塁の調整値（打球の結果が現実の割合になるように合わせたもの）
+const DEFENSE = {
+  react: { pitcher: 640, catcher: 700, outfield: 580, infield: 440 },   // 打球への反応（ミリ秒）
+  transfer: [450, 1000], outTransfer: [850, 1550], pivot: [750, 1450],   // 捕ってから投げるまで
+  nerve: [-150, 560],
+  third: 600,                              // 外野の深い打球で三塁を狙うときの思い切り（ミリ秒）                      // 走者の慎重さ（小さいほど次の塁を狙う）
+  foulCatch: 0.25,                         // 追いつけるファウルフライを実際に捕れる割合
+};
+const FIELDER = { speed: 7.5, accel: 6, reach: 1.18 };   // reach は飛びついて届く距離
+const REACT = who => DEFENSE.react[typeof who === 'string' ? who : who >= 4 ? 'outfield' : 'infield'];
+function moveTime(d) {                    // d メートル動くのにかかるミリ秒
+  const { speed, accel } = FIELDER, ramp = speed * speed / (2 * accel);
+  return 1000 * (d < ramp ? Math.sqrt(2 * d / accel) : speed / accel + (d - ramp) / speed);
+}
+const THROW_SPEED = 35;                   // 送球の平均速度（m/s、約126km/h）
+const throwTime = d => Math.max(380, d / THROW_SPEED * 1000);
+const BATTER_RUN = 4300;                  // 打ってから一塁まで
+const NEXT_RUN = 3500;                    // 塁間ひとつ分
+const runTime = (id, bases) => bases <= 0 ? 0 : (id === 0 ? BATTER_RUN : NEXT_RUN) + (bases - 1) * NEXT_RUN;
+
+// 打球に最初に追いつける野手と、その時刻・場所
+function findIntercept(sim) {
+  let best = null;
+  for (const who of [0, 1, 2, 3, 4, 5, 6, 'pitcher', 'catcher']) {
+    const home = homeOf(who);
+    let found = null;
+    for (const s of sim.samples) {
+      if (sim.entitledT !== null && s.t >= sim.entitledT) break;   // 客席に入った球は捕れない
+      if (s.y > (s.t < 1200 && who === 'pitcher' ? 2.2 : 2.7)) continue;
+      const d = Math.max(0, dist2(home, [s.x, s.z]) - FIELDER.reach);
+      if (REACT(who) + moveTime(d) <= s.t) { found = { who, t: s.t, pos: [s.x, s.z], y: s.y, d }; break; }
+    }
+    if (!found && sim.entitledT !== null) continue;
+    if (!found) {                          // 止まった球を拾いに行く
+      const e = sim.end, d = Math.max(0, dist2(home, [e.x, e.z]) - 0.8);
+      found = { who, t: Math.max(e.t, REACT(who) + moveTime(d)), pos: [e.x, e.z], y: e.y, d };
+    }
+    // 体はグラブの届く分だけ手前で止まる
+    const full = dist2(home, found.pos);
+    found.stand = full > 0 ? lerp2(home, found.pos, Math.min(1, found.d / full)) : home;
+    if (!best || found.t < best.t) best = found;
+  }
+  return best;
+}
+
+// 打ってから t ミリ秒後の野手の位置
+function fielderAt(h, who, t) {
+  let pos = homeOf(who);
+  for (const m of h.moves) {
+    if (m.who === who && m.t0 <= t) pos = lerp2(m.from, m.to, runEase(clamp01((t - m.t0) / Math.max(1, m.t1 - m.t0))));
+  }
+  return pos;
+}
+
+// 走り出しと止まり際をなめらかにする
+function runEase(u) {
+  const a = 0.18, v = 1 / (1 - a);
+  if (u < a) return v * u * u / (2 * a);
+  if (u < 1 - a) return v * (u - a / 2);
+  return 1 - v * (1 - u) * (1 - u) / (2 * a);
+}
+
+// 走者の位置。塁をまたいで走るときは外側にふくらんで回る
+function runnerAt(r, t) {
+  const time = r.out ? Math.min(t, r.outAt) : t;
+  const u = r.to === r.from ? 0 : clamp01((time - r.t0) / (r.t1 - r.t0));
+  const s = r.from + (r.to - r.from) * runEase(u);
+  const i = Math.min(Math.floor(s), 3), f = s - i;
+  const pos = lerp2(BASE_RUN[i], BASE_RUN[i + 1], f);
+  if (r.to - r.from > 1) {
+    const dx = pos[0], dz = pos[1] + 19.4, len = Math.hypot(dx, dz) || 1;
+    const bulge = Math.sin(Math.PI * f) * 1.6;
+    pos[0] += dx / len * bulge;
+    pos[1] += dz / len * bulge;
+  }
+  const gone = (r.out && t > r.outAt + 700) || (!r.out && r.to === 4 && t > r.t1 + 300);
+  return { pos, gone };
+}
+
+const GROUND = 0.12;
+// 打球そのもの（まだ誰も触っていない）の位置
+const battedBallAt = (h, t) => sampleAt(h.sim.samples, t);
+
+// 打ってから t ミリ秒後のボールの位置
+function hitBallAt(h, t) {
+  let index = -1;
+  h.events.forEach((e, i) => { if (e.t0 <= t) index = i; });
+  if (index < 0) return battedBallAt(h, t);
+  const event = h.events[index];
+  if (event.kind === 'hold') {
+    const [x, z] = fielderAt(h, event.who, t);
+    const glove = { x, y: 1.2, z };
+    const u = (t - event.t0) / 160;       // 拾い上げるときは瞬間移動させない
+    if (u >= 1) return glove;
+    const before = hitBallAt(h, event.t0 - 1);
+    return { x: before.x + (x - before.x) * u, y: before.y + (glove.y - before.y) * u, z: before.z + (z - before.z) * u };
+  }
+  const u = clamp01((t - event.t0) / (event.t1 - event.t0));
+  if (event.kind === 'roll') {             // こぼれたボールが弾んで転がる
+    const [x, z] = lerp2(event.from, event.to, u * (2 - u));
+    const fall = Math.max(0, event.y - GROUND) * Math.max(0, 1 - u * 4);
+    return { x, y: GROUND + fall + Math.abs(Math.sin(u * Math.PI * 3)) * (1 - u) * (1 - u) * 0.7, z };
+  }
+  const [x, z] = lerp2(event.from, event.to, u);   // 送球は重力どおりの山なり
+  const seconds = (event.t1 - event.t0) / 1000;
+  return { x, y: 1.4 + PHYS.g * seconds * seconds / 2 * u * (1 - u), z };
+}
+
+const ERROR_RATE = REAL.error;   // 野手が捕球に失敗する確率
+
+// 物理演算した打球に対して、守備と走塁の時間を比べて結果を決める
+function planPlay(h, bases, outs, forceError) {
+  const sim = h.sim;
+  Object.assign(h, { moves: [], events: [], runners: [], error: false });
+  const move = (who, dest, t0, t1) => h.moves.push({ who, from: fielderAt(h, who, t0), to: dest, t0, t1 });
+  const hold = (who, t0) => h.events.push({ kind: 'hold', who, t0 });
+
+  // 走者。id は打つ前にいた塁（0 は打者）
+  h.runners.push({ id: 0, from: 0, to: 0, t0: 0, t1: 1 });
+  bases.forEach((on, i) => { if (on) h.runners.push({ id: i + 1, from: i + 1, to: i + 1, t0: 0, t1: 1 }); });
+  const runner = id => h.runners.find(r => r.id === id);
+  const send = (id, dest, t0, t1) => Object.assign(runner(id), { to: dest, t0, t1 });
+  const putOut = (id, dest, t0, t1, outAt) => Object.assign(runner(id), { to: dest, t0, t1: Math.max(t1, outAt + 200), out: true, outAt });
+
+  const found = findIntercept(sim);       // 誰も届かずにスタンドへ入ったら null
+  const hit = found ? { ...found, pos: found.stand } : { who: 5, t: sim.duration, pos: FIELD_POS[5], y: 0, d: 0 };
+  const inAir = sim.bounceT === null ? true : hit.t < sim.bounceT;
+  const caughtAir = inAir && (sim.wallT === null || hit.t < sim.wallT) && hit.t < sim.duration - 20 && sim.homerT === null;
+  Object.assign(h, { chaser: hit.who, runEnd: hit.t, grounded: !inAir, to: found ? { x: found.pos[0], y: found.y, z: found.pos[1] } : { x: sim.end.x, y: sim.end.y, z: sim.end.z } });
+  const outfield = typeof hit.who === 'number' && hit.who >= 4;
+
+  const outcome = { outs: 0, hit: false, text: '', sub: '' };
+  let end = hit.t, voidRuns = false;
+  const chase = () => move(hit.who, hit.stand, REACT(hit.who), Math.max(REACT(hit.who) + 200, Math.min(hit.t, REACT(hit.who) + moveTime(hit.d))));
+
+  // 打球を追いかけるが、フェンスの向こうへ消える
+  const chaseToFence = () => {
+    const a = Math.atan2(sim.end.x, -sim.end.z), spot = [Math.sin(a) * (fenceR(a) - 2), -Math.cos(a) * (fenceR(a) - 2)];
+    const who = [4, 5, 6].reduce((b, c) => dist2(homeOf(c), spot) < dist2(homeOf(b), spot) ? c : b);
+    move(who, spot, REACT(who), REACT(who) + moveTime(dist2(homeOf(who), spot)));
+    Object.assign(h, { chaser: who, runEnd: sim.duration, to: { x: sim.end.x, y: sim.end.y, z: sim.end.z } });
+  };
+
+  // エンタイトルツーベース：全員に2つの進塁が与えられる
+  if (!found && sim.entitledT !== null) {
+    h.result = 'hit';
+    h.grounded = false;
+    chaseToFence();
+    h.runners.forEach(r => { const to = Math.min(4, r.id + 2); send(r.id, to, 300, 300 + runTime(r.id, to - r.id)); });
+    outcome.hit = true;
+    outcome.text = 'エンタイトルツーベース！';
+    outcome.sub = 'ワンバウンドでスタンドイン';
+    end = sim.duration + 600;
+    return finish();
+  }
+
+  // ホームラン
+  if (sim.homerT !== null) {
+    h.result = 'homer';
+    chaseToFence();
+    h.runners.forEach(r => send(r.id, 4, 500, 500 + (4 - r.id) * 3400));
+    outcome.hit = true;
+    outcome.text = 'ホームラン！！';
+    outcome.sub = `飛距離 ${Math.round(Math.hypot(sim.end.x, sim.end.z))}m`;
+    h.end = sim.duration + 2400;
+    return finish();
+  }
+
+  // ファウル（ノーバウンドで捕れば打者アウト。客席際の打球はあと一歩届かないことが多い）
+  const missed = sim.foul && caughtAir && Math.random() >= DEFENSE.foulCatch;
+  if (sim.foul && (!caughtAir || missed)) {
+    h.result = 'foul';
+    if (missed) move(hit.who, lerp2(homeOf(hit.who), hit.stand, 0.7), REACT(hit.who), Math.max(REACT(hit.who) + 200, hit.t));
+    else chase();
+    h.runners = [];
+    h.end = Math.min(sim.duration + 300, 6000);
+    outcome.text = 'ファウル';
+    h.outcome = { ...outcome, bases: [...bases], runs: 0 };
+    return;
+  }
+  chase();
+
+  // 塁に入る野手
+  const coverFor = (base, holder) => {
+    if (base === 4) return hit.who === 'catcher' ? 'pitcher' : 'catcher';
+    if (base === 1) return hit.who === 0 ? 'pitcher' : 0;
+    if (base === 3) return hit.who === 3 ? 2 : 3;
+    const side = hit.pos[0] < 0 ? 1 : 2;
+    return side === holder || side === hit.who ? 3 - side : side;
+  };
+  // holder が from の時刻に持った球を base へ運ぶと、いつ着くか
+  const plan = (holder, pos, ready, base) => {
+    const own = (base === 1 && holder === 0) || (base === 3 && holder === 3) || (base === 2 && (holder === 1 || holder === 2));
+    const d = dist2(pos, BASE_FIELD[base]);
+    if (own && d < 9) return { own: true, base, holder, ready, arrive: ready + moveTime(d) * 0.75 };
+    const receiver = coverFor(base, holder);
+    const covered = 150 + moveTime(Math.max(0, dist2(homeOf(receiver), BASE_FIELD[base]) - 1.5));   // 体を伸ばして捕る
+    let arrive = ready + throwTime(d), relay = null;
+    if (d > 55) {                                    // 遠いときは中継
+      const who = [hit.pos[0] < 0 ? 2 : 1, 1, 2, 0].find(w => w !== receiver && w !== hit.who);
+      const spot = lerp2(pos, BASE_FIELD[base], 0.55);
+      const reach = Math.max(ready + throwTime(dist2(pos, spot)), 300 + moveTime(dist2(homeOf(who), spot)));
+      relay = { who, spot, reach };
+      arrive = reach + 450 + throwTime(dist2(spot, BASE_FIELD[base]));
+    }
+    return { own: false, base, holder, receiver, relay, ready, from: pos, arrive: Math.max(arrive, covered + 100) };
+  };
+  const execute = p => {
+    if (p.own) { move(p.holder, BASE_FIELD[p.base], p.ready, p.arrive); return p.holder; }
+    const throwBall = (by, from, to, t1, receiver) => {
+      const t0 = t1 - throwTime(dist2(from, to));
+      h.events.push({ kind: 'throw', by, from, to, t0, t1 });
+      hold(receiver, t1);
+    };
+    move(p.receiver, BASE_FIELD[p.base], 150, 150 + moveTime(Math.max(0, dist2(homeOf(p.receiver), BASE_FIELD[p.base]) - 1.5)));
+    if (p.relay) {
+      move(p.relay.who, p.relay.spot, 300, Math.min(p.relay.reach, 300 + moveTime(dist2(homeOf(p.relay.who), p.relay.spot))));
+      throwBall(p.holder, p.from, p.relay.spot, p.relay.reach, p.relay.who);
+      throwBall(p.relay.who, p.relay.spot, BASE_FIELD[p.base], p.arrive, p.receiver);
+    } else throwBall(p.holder, p.from, BASE_FIELD[p.base], p.arrive, p.receiver);
+    return p.receiver;
+  };
+
+  // エラー
+  if (!sim.foul && (forceError ?? Math.random() < ERROR_RATE)) {
+    h.error = true;
+    h.result = caughtAir ? 'flyout' : 'groundout';
+    const angle = rand(0, Math.PI * 2), drop = [hit.pos[0] + Math.cos(angle) * 3.5, hit.pos[1] + Math.sin(angle) * 3.5];
+    h.events.push({ kind: 'roll', from: found.pos, to: drop, y: hit.y, t0: hit.t, t1: hit.t + 700 });
+    move(hit.who, drop, hit.t + 350, hit.t + 1400);
+    hold(hit.who, hit.t + 1400);
+    h.runners.forEach(r => send(r.id, r.id + 1, 300, 300 + runTime(r.id, 1)));
+    outcome.text = 'エラー！';
+    outcome.sub = '守備のミスで出塁';
+    end = hit.t + 1900;
+    return finish();
+  }
+
+  hold(hit.who, hit.t);
+  // 捕ってから投げるまでの時間は、体勢によって毎回ばらつく
+  const transfer = rand(...(outfield ? DEFENSE.outTransfer : DEFENSE.transfer));
+  const PIVOT = rand(...DEFENSE.pivot);            // 併殺で受けてから次へ投げるまで
+
+  if (caughtAir) {
+    // ノーバウンドで捕球。走者は捕球を見てからタッチアップ
+    h.result = 'flyout';
+    putOut(0, 1, 300, 300 + BATTER_RUN, hit.t);
+    outcome.outs = 1;
+    outcome.text = sim.foul ? 'ファウルフライ' : h.la < 18 ? 'ライナーアウト' : 'フライアウト';
+    let threw = false;
+    if (outs + 1 < 3) {
+      for (const id of [3, 2]) {
+        if (!runner(id) || (id === 2 && runner(3) && runner(3).to === 3)) continue;
+        const p = plan(hit.who, hit.pos, hit.t + transfer, id + 1);
+        const arrive = hit.t + 150 + NEXT_RUN;
+        if (arrive > p.arrive + rand(-100, 250)) continue;   // 間に合いそうもなければ走らない
+        const out = !threw && arrive > p.arrive;
+        if (!threw) { execute(p); threw = true; end = Math.max(end, p.arrive + 500); }
+        if (out) {
+          putOut(id, id + 1, hit.t + 150, arrive, p.arrive);
+          outcome.outs++;
+          outcome.text = 'ダブルプレー！';
+          outcome.sub = 'タッチアップを刺した';
+        } else {
+          send(id, id + 1, hit.t + 150, arrive);
+          if (id === 3) outcome.text = '犠牲フライ！';
+          else outcome.sub = 'タッチアップで三塁へ';
+        }
+        if (outs + outcome.outs >= 3) break;
+      }
+    }
+    if (!threw) {
+      end = hit.t + 700;
+      if (outfield) {                                // 内野へ返球
+        const back = plan(hit.who, hit.pos, hit.t + transfer, 2);
+        execute(back);
+        end = back.arrive + 300;
+      }
+    }
+    voidRuns = false;
+    return finish();
+  }
+
+  // ゴロ・ヒット：まず封殺できるかを調べる
+  const forced = [true, bases[0], bases[0] && bases[1], bases[0] && bases[1] && bases[2]];
+  const runnerAt1 = id => 300 + runTime(id, 1);     // 次の塁に着く時刻
+  const tryChain = chain => {
+    let holder = hit.who, pos = hit.pos, ready = hit.t + transfer;
+    const steps = [];
+    for (const base of chain) {
+      const p = plan(holder, pos, ready, base);
+      if (p.arrive >= runnerAt1(base - 1) - 60) return null;   // 走者の方が早い
+      steps.push(p);
+      holder = p.own ? p.holder : p.receiver;
+      pos = BASE_FIELD[base];
+      ready = p.arrive + PIVOT;
+    }
+    return steps;
+  };
+  const options = [];
+  if (outs === 0 && forced[2]) options.push([3, 2, 1]);
+  if (outs < 2 && forced[3]) options.push([4, 1]);
+  if (outs < 2 && forced[1]) options.push([2, 1]);
+  if (outs < 2 && forced[3]) options.push([4]);
+  if (outs < 2 && forced[1]) options.push([2]);     // 併殺が無理でも、まず二塁で先の走者を刺す
+  options.push([1]);
+  if (forced[1]) options.push([2]);
+  if (forced[2]) options.push([3]);
+  if (forced[3]) options.push([4]);
+
+  let chain = null, steps = null;
+  for (const option of options) {
+    steps = tryChain(option);
+    if (steps) { chain = option; break; }
+  }
+
+  if (steps) {
+    h.result = 'groundout';
+    for (const p of steps) {
+      if (outs + outcome.outs >= 3) break;
+      execute(p);
+      const id = p.base - 1;
+      putOut(id, p.base, 300, runnerAt1(id), p.arrive);
+      outcome.outs++;
+      end = p.arrive + 600;
+    }
+    // アウトにならなかった走者
+    const three = outs + outcome.outs >= 3;
+    voidRuns = three;
+    for (const id of [3, 2, 1, 0]) {
+      const r = runner(id);
+      if (!r || r.out) continue;
+      const free = !h.runners.some(o => !o.out && o.id > id && o.to === id + 1 && id + 1 < 4);
+      const goes = forced[id] || (free && !three && (id === 2 ? hit.pos[0] > -5 : id === 3 && outs < 2 && Math.random() < 0.4));
+      if (goes) send(id, id + 1, 300, runnerAt1(id));
+    }
+    // 二塁で封殺したら一塁へも転送する（間に合わなければ打者はセーフ）
+    const relayToFirst = chain.length === 1 && chain[0] === 2 && outs < 2 && outs + outcome.outs < 3;
+    if (relayToFirst) {
+      const p = steps[0], q = plan(p.own ? p.holder : p.receiver, BASE_FIELD[2], p.arrive + PIVOT, 1);
+      execute(q);
+      end = q.arrive + 500;
+    }
+    outcome.text = outcome.outs === 3 ? 'トリプルプレー！！' : outcome.outs === 2 ? 'ダブルプレー！'
+      : chain[0] !== 1 ? 'フィルダースチョイス' : 'ゴロアウト';
+    if (outcome.text === 'フィルダースチョイス') outcome.sub = '先の走者をアウト、打者はセーフ';
+    if (relayToFirst) { outcome.text = '二塁フォースアウト！'; outcome.sub = '併殺ならず、一塁はセーフ'; }
+    return finish();
+  }
+
+  // 誰もアウトにできない：ヒット。各走者は送球より先に着ける塁まで進む
+  h.result = 'hit';
+  const throwArrive = base => plan(hit.who, hit.pos, hit.t + transfer, base).arrive;
+  const dest = {};
+  const nerve = rand(...DEFENSE.nerve);              // 走者の積極性（大きいほど慎重）
+  let reach = 1;
+  const deep = Math.hypot(hit.pos[0], hit.pos[1]) > 80;
+  while (reach < 4 && 300 + runTime(0, reach + 1) + nerve - (reach === 2 && deep ? DEFENSE.third : 0) < throwArrive(reach + 1)) reach++;
+  let ahead = 5;
+  for (const id of [3, 2, 1]) {
+    if (!runner(id)) continue;
+    let d = Math.min(4, id + (forced[id] ? 1 : 0));
+    const lead = outs === 2 ? -400 : 0;              // 2アウトなら打った瞬間にスタート
+    while (d < 4 && 300 + runTime(id, d + 1 - id) + lead + nerve < throwArrive(d + 1)) d++;
+    if (ahead < 4) d = Math.min(d, ahead - 1);
+    dest[id] = d; ahead = d;
+  }
+  const behind = h.runners.filter(r => r.id > 0).sort((a, b) => a.id - b.id)[0];
+  if (behind && dest[behind.id] < 4) reach = Math.min(reach, dest[behind.id] - 1);
+  dest[0] = Math.max(1, reach);
+
+  // 送球先：一番きわどい走者の塁
+  const going = h.runners.map(r => ({ id: r.id, d: dest[r.id] })).filter(r => r.d > r.id);
+  const goal = going.some(r => r.d === 4) ? 4 : Math.min(3, Math.max(2, dest[0] + (dest[0] === 1 ? 1 : 0)));
+  const p = plan(hit.who, hit.pos, hit.t + transfer, goal);
+  execute(p);
+  end = p.arrive + 500;
+  let thrownOut = null;
+  for (const r of going) {
+    const arrive = 300 + runTime(r.id, r.d - r.id) + (r.id > 0 && outs === 2 ? -400 : 0);
+    if (r.d === goal && arrive > p.arrive + 60 && !(r.id === 0 && r.d === 1) && !forced[r.id] && !thrownOut) {
+      putOut(r.id, r.d, 300, arrive, p.arrive);      // 欲張って刺される
+      thrownOut = r;
+      outcome.outs++;
+    } else send(r.id, r.d, 300, arrive);
+  }
+  outcome.hit = true;
+  const safeBases = thrownOut?.id === 0 ? dest[0] - 1 : dest[0];
+  outcome.text = ['ヒット！', 'ヒット！', 'ツーベース！', 'スリーベース！', 'ランニングホームラン！！'][safeBases];
+  if (safeBases === 1 && !outfield) outcome.text = '内野安打！';
+  if (sim.wallDirect && hit.t > sim.wallT) outcome.text = 'フェンス直撃の' + outcome.text.replace('ヒット', 'シングルヒット');
+  if (thrownOut) outcome.sub = thrownOut.d === 4 ? 'ホームで走者アウト' : '次の塁を狙った走者はアウト';
+  voidRuns = false;
+  return finish();
+
+  function finish() {
+    const runs = voidRuns ? 0 : h.runners.filter(r => !r.out && r.to === 4).length;
+    const after = [false, false, false];
+    h.runners.forEach(r => { if (!r.out && r.to >= 1 && r.to <= 3) after[r.to - 1] = true; });
+    if (runs) outcome.sub = `${runs}点追加！` + (h.result === 'homer' ? `　${outcome.sub}` : '');
+    if (h.result !== 'homer') {
+      for (const r of h.runners) if (!r.out && r.to !== r.from && !voidRuns) end = Math.max(end, r.t1 + 150);
+      h.end = end + 250;
+    }
+    h.outcome = { ...outcome, bases: after, runs };
+  }
+}
+
+// 当たり方（打球速度・角度・方向）から、打球を計算してプレーを組み立てる
+function startHitAnim(contact, forceError) {
+  const from = world(ball.tx, ball.ty);
+  const sim = simulateBall(from, contact.ev, contact.la, contact.spray);
+  hitAnim = { sim, from, la: contact.la, ev: contact.ev, dur: sim.duration, start: performance.now() };
+  planPlay(hitAnim, g.bases, g.outs, forceError);
+  ball.hidden = true;
+}
+
+// ---- 選手の動き ----
+const angleDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+
+// 目的の位置へ置き、移動した距離に合わせて脚と腕を振る。向きもなめらかに変える
+function animatePlayer(p, pos, lookAt, dt, crouch = 0) {
+  const prev = p.last ?? pos;
+  let dx = pos[0] - prev[0], dz = pos[1] - prev[1], d = Math.hypot(dx, dz);
+  const jumped = !p.last || d > 6;     // 守備位置へ戻すときなどは一瞬で
+  if (jumped) d = 0;
+  p.last = [pos[0], pos[1]];
+  const speed = dt > 0 ? d / dt : 0;
+  const k = 1 - Math.exp(-dt * 10);
+  p.amp = jumped ? 0 : (p.amp ?? 0) + (Math.min(speed / 6, 1) - (p.amp ?? 0)) * k;
+  p.phase = (p.phase ?? 0) + d * 2;
+  const want = speed > 1 && !jumped ? Math.atan2(dx, dz) : Math.atan2(lookAt[0] - pos[0], lookAt[1] - pos[1]);
+  p.heading = jumped ? want : p.heading + angleDiff(want, p.heading) * (1 - Math.exp(-dt * 12));
+  const swing = Math.sin(p.phase) * p.amp;
+  p.group.position.set(pos[0], Math.abs(swing) * 0.08, pos[1]);
+  p.group.rotation.set(p.amp * 0.2 + crouch, p.heading, 0, 'YXZ');
+  p.legs.forEach((leg, i) => { leg.rotation.x = swing * (i ? 0.9 : -0.9); });
+  p.arms.forEach((arm, i) => { arm.rotation.x = swing * (i ? -0.8 : 0.8); });
+}
+
+function movePlayers(now, dt) {
+  const h = hitAnim;
+  const e = h ? playTime(now - h.start) : 0;
+  const ballPosNow = h ? hitBallAt(h, e) : null;
+  const watch = ballPosNow ? [ballPosNow.x, ballPosNow.z] : [0, 0];
+
+  const players = view.fielders.map((p, who) => ({ p, who }));
+  players.push({ p: view.pitcher, who: 'pitcher' }, { p: view.catcher, who: 'catcher' });
+  for (const { p, who } of players) {
+    const pos = h ? fielderAt(h, who, e) : homeOf(who);
+    // ゴロを拾うときは腰を落とす
+    const pickup = h && who === h.chaser && h.grounded ? Math.max(0, 1 - Math.abs(e - h.runEnd) / 300) : 0;
+    animatePlayer(p, pos, watch, dt, pickup * 0.55);
+    // 送球する腕
+    let throwing = 0;
+    for (const ev of h?.events ?? []) {
+      if (ev.kind === 'throw' && ev.by === who) {
+        const u = (e - ev.t0 + 150) / 320;
+        if (u > 0 && u < 1) throwing = Math.sin(Math.PI * u);
+      }
+    }
+    if (who === 'pitcher') {
+      const windup = g.phase === 'pitch' ? Math.min((now - ball.start) / 260, 1) : 0;
+      view.shoulder.rotation.x = h && e >= CUT
+        ? Math.PI * 0.93 - throwing * 2.6 - Math.sin(p.phase) * p.amp * 0.8
+        : -0.5 + windup * 2.9;
+    } else if (throwing) {
+      p.arms[1].rotation.x = -throwing * 2.7;
+    }
+  }
+  view.catcher.group.visible = !!h && e >= CUT;
+
+  const playing = h && e >= CUT && h.runners.length > 0;
+  view.runners.forEach((p, id) => {
+    const r = playing ? h.runners.find(x => x.id === id) : null;
+    let pos = BASE_RUN[id], visible = !playing && id > 0 && g.bases[id - 1], look = [0, 0];
+    if (r) {
+      const at = runnerAt(r, e);
+      pos = at.pos;
+      visible = !at.gone;
+      look = BASE_RUN[Math.min(r.to + 1, 4)];
+    }
+    p.group.visible = visible;
+    animatePlayer(p, pos, look, dt);
+  });
+  view.rig.visible = !(playing && h.runners.some(r => r.id === 0));
+}
+
+// 打ったあとのカメラの目標位置。{ pos, look, rate }
+function cameraGoal(h, e, ballNow) {
+  const wide = (y, z, lz, rate = 2.2) => ({ pos: new THREE.Vector3(0, y, z), look: new THREE.Vector3(0, 0, lz), rate });
+  const homer = h.result === 'homer';
+  const infield = h.grounded && Math.hypot(h.to.x, h.to.z) < 48 && h.result !== 'foul';
+  if (infield) return wide(25, 17, -21);                                   // 内野全体
+  if (homer && e > h.sim.duration + 1200) return wide(30, 24, -24);        // ベース一周
+  if (!homer && h.result !== 'foul' && e > h.runEnd + 300) return wide(40, 32, -36);   // 送球と走塁
+  const look = new THREE.Vector3(ballNow.x, ballNow.y * 0.85, ballNow.z);
+  return {
+    pos: new THREE.Vector3(ballNow.x * 0.4, 9 + ballNow.y * 0.3, 11 + Math.min(0, ballNow.z) * 0.45),
+    look, rate: 7,
+  };
+}
+
+// 判定で使う画面座標を、ホーム上の3D座標に変換する
+const SCALE = 1 / 220;
+function world(px, py) {
+  return { x: (px - 400) * SCALE, y: 0.5 + (ZONE.y + ZONE.h - py) * SCALE, z: 0 };
+}
+
+// 曲がらなかった場合に球が来る位置（打者に表示するポイント）
+const aimPoint = b => world(b.tx - b.type.dx, b.ty - b.type.dy);
+
+// t=0 でリリース、t=1 でホームベース到達。投げた直後から一定の割合で曲がり続ける（放物線）
+// ふくらみ（arc）は途中の形だけを変える。到達点と変化量は変わらない
+function ballPos(b, t) {
+  const end = world(b.tx, b.ty), aim = aimPoint(b);
+  const bend = t * t;
+  const hump = t > 0 && t < 1 ? 4 * t * (1 - t) : 0;
+  return {
+    x: 0.35 + (aim.x - 0.35) * t + (end.x - aim.x) * bend + b.type.arc[0] * hump,
+    y: 1.8 + (aim.y - 1.8) * t + (end.y - aim.y) * bend + b.type.arc[1] * hump,
+    z: -17.5 * (1 - t),
+  };
+}
+
+// ---- 3Dの舞台 ----
+let THREE, renderer, scene, camera, view;
+const CAM_POS = [0, 2.05, 4.5];
+const CAM_LOOK = [0, 0.85, -6];
+
+function mat(color) { return new THREE.MeshLambertMaterial({ color }); }
+
+function add(geo, color, x, y, z, parent = scene) {
+  const m = new THREE.Mesh(geo, mat(color));
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  parent.add(m);
+  return m;
+}
+
+// 地面に貼る平らな図形（points は [x, z]）
+function flat(points, color, y) {
+  const shape = new THREE.Shape(points.map(([x, z]) => new THREE.Vector2(x, -z)));
+  const m = add(new THREE.ShapeGeometry(shape), color, 0, y, 0);
+  m.rotation.x = -Math.PI / 2;
+  m.castShadow = false;
+  m.receiveShadow = true;
+  return m;
+}
+
+function disc(x, z, r, color, y) {
+  const pts = [];
+  for (let i = 0; i < 40; i++) {
+    const a = i / 40 * Math.PI * 2;
+    pts.push([x + Math.cos(a) * r, z + Math.sin(a) * r]);
+  }
+  return flat(pts, color, y);
+}
+
+// ---- 選手とユニフォーム ----
+const TEAMS = {
+  you: { name: 'YOU', base: '#f6f5ef', accent: '#14336b', stripe: true },   // 白地に紺の縦じま
+  cpu: { name: 'CPU', base: '#b9bec7', accent: '#a81d2a', stripe: false },  // グレーに赤
+};
+const jerseyCache = {};
+
+// 胴に巻くユニフォームの絵。中央が胸、左右の端が背中の中心になる
+function jerseyTexture(key, number, mirrored) {
+  const id = key + number + (mirrored ? 'm' : '');
+  if (jerseyCache[id]) return jerseyCache[id];
+  const team = TEAMS[key];
+  const c = document.createElement('canvas');
+  c.width = 1024; c.height = 512;
+  const s = c.getContext('2d');
+  // 左打者は体ごと反転して描くので、文字が裏返らないように先に反転しておく
+  if (mirrored) { s.translate(1024, 0); s.scale(-1, 1); }
+  s.fillStyle = team.base; s.fillRect(0, 0, 1024, 512);
+  if (team.stripe) {
+    s.fillStyle = 'rgba(20,51,107,0.35)';
+    for (let x = 14; x < 1024; x += 32) s.fillRect(x, 0, 4, 512);
+  }
+  // 脇の切り替え、襟、前立て、ボタン
+  s.fillStyle = team.accent;
+  s.fillRect(250, 0, 12, 512); s.fillRect(762, 0, 12, 512);
+  s.fillRect(0, 0, 1024, 20);
+  s.fillRect(488, 0, 8, 512); s.fillRect(528, 0, 8, 512);
+  for (let y = 60; y < 500; y += 85) {
+    s.beginPath(); s.arc(512, y, 9, 0, Math.PI * 2); s.fill();
+  }
+  const word = (str, x, y, size) => {
+    s.font = `900 ${size}px "Arial Black", Arial, sans-serif`;
+    s.textAlign = 'center'; s.textBaseline = 'middle'; s.lineJoin = 'round';
+    s.lineWidth = size * 0.14; s.strokeStyle = '#fff'; s.strokeText(str, x, y);
+    s.fillStyle = team.accent; s.fillText(str, x, y);
+  };
+  // 胸：チーム名と小さい番号
+  word(team.name, 512, 175, 104);
+  word(String(number), 610, 305, 80);
+  // 背中：名前と大きい番号（端でつながるように両側へ描く）
+  for (const x of [0, 1024]) {
+    word(team.name, x, 105, 70);
+    word(String(number), x, 295, 250);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  return (jerseyCache[id] = tex);
+}
+
+// 材質を指定して部品を置く
+function part(geo, material, x, y, z, parent) {
+  const m = new THREE.Mesh(geo, material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  parent.add(m);
+  return m;
+}
+
+// 2点を結ぶ、太さが変わる手足
+function bone(a, b, r0, r1, material, parent) {
+  const from = new THREE.Vector3(...a), to = new THREE.Vector3(...b);
+  const dir = to.clone().sub(from);
+  const m = part(new THREE.CylinderGeometry(r1, r0, dir.length(), 12), material, 0, 0, 0, parent);
+  m.position.copy(from).addScaledVector(dir, 0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  return m;
+}
+
+const ball3 = (r, w = 16, h = 12) => new THREE.SphereGeometry(r, w, h);
+const box = (x, y, z) => new THREE.BoxGeometry(x, y, z);
+
+// 肩 → ひじ → 手。半そでの下にアンダーシャツがのぞく
+function makeArm(m, shoulder, elbow, hand, parent, handMat = m.skin) {
+  const mid = shoulder.map((v, i) => v + (elbow[i] - v) * 0.7);
+  part(ball3(0.085), m.sleeve, ...shoulder, parent);
+  bone(shoulder, mid, 0.082, 0.068, m.sleeve, parent);
+  bone(mid, elbow, 0.058, 0.054, m.accent, parent);
+  part(ball3(0.055), m.skin, ...elbow, parent);
+  bone(elbow, hand, 0.052, 0.037, m.skin, parent);
+  part(ball3(0.05), handMat, ...hand, parent);
+}
+
+function makeGlove(m, x, y, z, parent) {
+  const glove = part(ball3(0.11), m.leather, x, y, z, parent);
+  glove.scale.set(1, 1.15, 0.55);
+  part(new THREE.TorusGeometry(0.08, 0.016, 8, 20), m.lace, x, y + 0.02, z + 0.05, parent);
+}
+
+// arms: 'field'（左手にグローブ）, 'pitch'（投げる腕は別に作る）, 'none'
+function makePlayer(x, z, number, { arms = 'field', helmet = false, face = null } = {}) {
+  const lambert = color => new THREE.MeshLambertMaterial({ color });
+  const m = {
+    jersey: lambert('#fff'), sleeve: lambert('#fff'), pants: lambert('#fff'), accent: lambert('#333'),
+    skin: lambert('#e8b890'), black: lambert('#151515'), white: lambert('#f4f4f4'),
+    leather: lambert('#8a4b1f'), lace: lambert('#d9a066'),
+    cap: helmet ? new THREE.MeshPhongMaterial({ color: '#333', shininess: 90 }) : lambert('#333'),
+  };
+  const p = new THREE.Group();
+  p.position.set(x, 0, z);
+  p.rotation.y = face ?? Math.atan2(-x, -z);   // 指定がなければホームを向く
+
+  const legs = [];
+  for (const s of [-1, 1]) {
+    const leg = new THREE.Group();
+    leg.position.y = 0.9;
+    p.add(leg);
+    legs.push(leg);
+    // スパイク、ソックス、ズボン
+    part(box(0.14, 0.08, 0.27), m.black, s * 0.19, 0.05, 0.05, leg);
+    part(box(0.145, 0.025, 0.2), m.white, s * 0.19, 0.055, 0.04, leg);
+    bone([s * 0.19, 0.08, 0], [s * 0.16, 0.45, 0], 0.052, 0.075, m.accent, leg);
+    bone([s * 0.19, 0.13, 0], [s * 0.18, 0.22, 0], 0.06, 0.065, m.white, leg);
+    bone([s * 0.16, 0.43, 0], [s * 0.11, 0.9, 0], 0.084, 0.112, m.pants, leg);
+    part(ball3(0.088), m.pants, s * 0.158, 0.45, 0, leg);
+    bone([s * 0.245, 0.45, 0], [s * 0.222, 0.9, 0], 0.012, 0.012, m.accent, leg);  // 側面のライン
+    for (const piece of leg.children) piece.position.y -= 0.9;
+  }
+  const hips = part(new THREE.CylinderGeometry(0.2, 0.21, 0.14, 20), m.pants, 0, 0.9, 0, p);
+  hips.scale.z = 0.72;
+  const belt = part(new THREE.CylinderGeometry(0.203, 0.203, 0.055, 20), m.black, 0, 0.975, 0, p);
+  belt.scale.z = 0.73;
+  part(box(0.07, 0.04, 0.02), m.white, 0, 0.975, 0.15, p);  // バックル
+
+  const torso = part(new THREE.CylinderGeometry(0.245, 0.197, 0.55, 32, 1, true, Math.PI), m.jersey, 0, 1.275, 0, p);
+  torso.scale.z = 0.7;
+  const shoulders = part(new THREE.SphereGeometry(0.245, 32, 8, 0, Math.PI * 2, 0, Math.PI / 2), m.sleeve, 0, 1.55, 0, p);
+  shoulders.scale.set(1, 0.38, 0.7);
+
+  // 首、頭、顔
+  bone([0, 1.58, 0], [0, 1.69, 0], 0.065, 0.06, m.skin, p);
+  const collar = part(new THREE.TorusGeometry(0.075, 0.018, 8, 24), m.accent, 0, 1.635, 0, p);
+  collar.rotation.x = Math.PI / 2;
+  part(ball3(0.135, 24, 18), m.skin, 0, 1.78, 0, p);
+  for (const s of [-1, 1]) {
+    part(ball3(0.016, 8, 6), m.black, s * 0.048, 1.79, 0.126, p);
+    part(ball3(0.028, 8, 6), m.skin, s * 0.135, 1.775, 0, p);
+  }
+
+  // 帽子（打者と走者はヘルメット）
+  const dome = new THREE.SphereGeometry(helmet ? 0.165 : 0.145, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2);
+  part(dome, m.cap, 0, 1.81, -0.005, p);
+  const brim = part(new THREE.CylinderGeometry(0.11, 0.11, 0.016, 20, 1, false, -Math.PI / 2, Math.PI), m.cap, 0, 1.815, 0.11, p);
+  brim.scale.z = 1.05;
+  part(ball3(0.018, 8, 6), m.cap, 0, helmet ? 1.975 : 1.955, 0, p);
+  part(box(0.06, 0.05, 0.012), m.white, 0, 1.875, helmet ? 0.15 : 0.13, p);  // 帽章
+  if (helmet) {
+    const flap = part(ball3(0.075), m.cap, 0.14, 1.765, 0, p);
+    flap.scale.set(0.45, 1, 0.9);
+  }
+
+  // arms: 'field'（両腕とグローブ）, 'run'（両腕）, 'pitch'（グローブの腕だけ）, 'none'
+  const armGroups = [];
+  const shoulderArm = s => {
+    const a = new THREE.Group();
+    a.position.set(s * 0.25, 1.49, 0);
+    p.add(a);
+    makeArm(m, [0, 0, 0], [s * 0.14, -0.27, 0.04], [s * 0.12, -0.49, 0.19], a);
+    armGroups.push(a);
+    return a;
+  };
+  if (arms !== 'none') {
+    const left = shoulderArm(-1);
+    if (arms !== 'run') makeGlove(m, -0.12, -0.51, 0.25, left);
+    if (arms !== 'pitch') shoulderArm(1);
+  }
+  scene.add(p);
+
+  let worn = '';
+  const dress = (key, mirrored = false) => {
+    if (worn === key + mirrored) return;
+    worn = key + mirrored;
+    const team = TEAMS[key];
+    m.jersey.map = jerseyTexture(key, number, mirrored);
+    m.jersey.needsUpdate = true;
+    m.sleeve.color.set(team.base);
+    m.pants.color.set(team.base);
+    m.accent.color.set(team.accent);
+    m.cap.color.set(team.accent);
+  };
+  dress('cpu');
+  return { group: p, mats: m, legs, arms: armGroups, dress };
+}
+
+// ---- PayPayドーム風の球場 ----
+const WALL_H = 4.2;
+// 外野フェンスまでの距離：両翼100m、中堅122m（a はセンターを0とする角度）
+const fenceR = a => 100 + 22 * Math.cos(2 * a);
+
+// グラウンドを一周する壁の線を、外向きの方向つきで細かく刻む
+function wallPath(step) {
+  const corners = [];
+  for (let i = 0; i <= 30; i++) {            // 外野フェンス（左翼→右翼）
+    const a = -Math.PI / 4 + i / 30 * Math.PI / 2;
+    corners.push([Math.sin(a) * fenceR(a), -Math.cos(a) * fenceR(a)]);
+  }
+  corners.push([40, -14], [20, 8], [8, 17], [-8, 17], [-20, 8], [-40, -14], corners[0]);
+
+  const normals = corners.slice(1).map(([x, z], i) => {
+    const dx = x - corners[i][0], dz = z - corners[i][1], len = Math.hypot(dx, dz);
+    return [dz / len, -dx / len];
+  });
+  const n = normals.length;
+  const mix = (a, b) => {                     // 角では隣り合う向きを平均する
+    const x = a[0] + b[0], z = a[1] + b[1], len = Math.hypot(x, z);
+    return [x / len, z / len];
+  };
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const [x0, z0] = corners[i], [x1, z1] = corners[i + 1];
+    const n0 = mix(normals[(i + n - 1) % n], normals[i]), n1 = mix(normals[i], normals[(i + 1) % n]);
+    const count = Math.max(1, Math.round(Math.hypot(x1 - x0, z1 - z0) / step));
+    for (let k = 0; k < count; k++) {
+      const t = k / count;
+      out.push({
+        x: x0 + (x1 - x0) * t, z: z0 + (z1 - z0) * t,
+        nx: n0[0] + (n1[0] - n0[0]) * t, nz: n0[1] + (n1[1] - n0[1]) * t,
+      });
+    }
+  }
+  return out;
+}
+
+// 壁の線に沿った帯（外へ d、高さ y の2辺を結ぶ）
+function ribbon(path, d0, y0, d1, y1, color) {
+  const v = [], idx = [];
+  path.concat(path[0]).forEach((p, i) => {
+    v.push(p.x + p.nx * d0, y0, p.z + p.nz * d0, p.x + p.nx * d1, y1, p.z + p.nz * d1);
+    if (i < path.length) { const k = i * 2; idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2); }
+  });
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide }));
+  scene.add(m);
+}
+
+function buildStadium() {
+  const path = wallPath(3);
+  ribbon(path, 0, 0, 0, WALL_H, '#14532d');                 // フェンス
+  ribbon(path, 0, WALL_H - 0.25, -0.05, WALL_H, '#ffd400'); // フェンス上の黄色い線
+
+  // 2層のスタンド [内側の距離, 高さ, 段数]
+  const decks = [[1, WALL_H + 0.4, 18], [20, 19, 10]];
+  const seats = [];
+  const seatPath = wallPath(0.75);
+  for (const [d0, y0, rows] of decks) {
+    ribbon(path, d0 - 1, y0 - 0.6, d0 + rows * 0.95, y0 + rows * 0.6 - 0.6, '#27405c');
+    if (d0 > 1) ribbon(path, d0 - 1, y0 - 2.4, d0 - 1, y0 - 0.6, '#c9ced6');  // 上の層の手すり壁
+    for (let row = 0; row < rows; row++) {
+      for (const p of seatPath) {
+        const d = d0 + row * 0.95;
+        seats.push([p.x + p.nx * d + rand(-0.12, 0.12), y0 + row * 0.6, p.z + p.nz * d + rand(-0.12, 0.12)]);
+      }
+    }
+  }
+  ribbon(path, 30, 24, 30, 34, '#8d96a3');                  // 最上部の壁
+
+  // 観客（全席が埋まった満員）
+  const flatMat = () => new THREE.MeshLambertMaterial({ color: '#fff' });
+  const bodies = new THREE.InstancedMesh(new THREE.BoxGeometry(0.55, 0.7, 0.4), flatMat(), seats.length);
+  const heads = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.22, 0), flatMat(), seats.length);
+  const shirts = ['#ffd400', '#ffd400', '#ffd400', '#ffffff', '#ffffff', '#222222', '#e8505b', '#3d7edb'].map(c => new THREE.Color(c));
+  const skins = ['#f0c8a0', '#d9a77c', '#f6d7b8', '#3a2a20'].map(c => new THREE.Color(c));
+  const dummy = new THREE.Object3D();
+  seats.forEach(([x, y, z], i) => {
+    const jump = rand(0, 0.18);
+    dummy.position.set(x, y + jump, z);
+    dummy.rotation.y = Math.atan2(-x, -z - 40);
+    dummy.updateMatrix();
+    bodies.setMatrixAt(i, dummy.matrix);
+    bodies.setColorAt(i, shirts[Math.floor(Math.random() * shirts.length)]);
+    dummy.position.y += 0.55;
+    dummy.updateMatrix();
+    heads.setMatrixAt(i, dummy.matrix);
+    heads.setColorAt(i, skins[Math.floor(Math.random() * skins.length)]);
+  });
+  scene.add(bodies, heads);
+
+  // ドーム屋根と骨組み
+  const R = 150, H = 82, CZ = -48;
+  const roof = new THREE.Mesh(
+    new THREE.SphereGeometry(R, 64, 24, 0, Math.PI * 2, 0, Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: '#c3c9d1', side: THREE.BackSide }));
+  roof.scale.y = H / R;
+  roof.position.z = CZ;
+  scene.add(roof);
+  const girder = (points, radius) => scene.add(new THREE.Mesh(
+    new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 48, radius, 5),
+    new THREE.MeshBasicMaterial({ color: '#6f7a89' })));
+  const on = (a, e) => new THREE.Vector3(
+    Math.cos(a) * Math.cos(e) * (R - 1), Math.sin(e) * (H - 1), CZ + Math.sin(a) * Math.cos(e) * (R - 1));
+  for (let i = 0; i < 18; i++) {
+    girder(Array.from({ length: 13 }, (_, k) => on(i / 18 * Math.PI * 2, k / 12 * 1.45)), 0.5);
+  }
+  for (const e of [0.45, 0.85, 1.2, 1.45]) {
+    girder(Array.from({ length: 49 }, (_, k) => on(k / 48 * Math.PI * 2, e)), 0.5);
+  }
+  // 照明
+  const lamp = new THREE.MeshBasicMaterial({ color: '#fffdf0' });
+  for (let i = 0; i < 72; i++) {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(1.1, 8, 6), lamp);
+    m.position.copy(on(i / 72 * Math.PI * 2, 0.62));
+    scene.add(m);
+  }
+
+  // バックスクリーン
+  const screen = new THREE.Mesh(box(34, 8.5, 0.4), new THREE.MeshLambertMaterial({ color: '#0f2a1d' }));
+  screen.position.set(0, 18.5, -137);
+  scene.add(screen);
+
+  // ファウルポール
+  for (const s of [-1, 1]) {
+    add(new THREE.CylinderGeometry(0.25, 0.25, 18, 8), '#fd3', s * 70.5, 9, -70.5);
+  }
+}
+
+function buildScene() {
+  renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('scene'), antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(800, 600, false);
+  renderer.shadowMap.enabled = true;
+
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color('#c3c9d1');
+  camera = new THREE.PerspectiveCamera(42, 4 / 3, 0.1, 600);
+  camera.position.set(...CAM_POS);
+
+  scene.add(new THREE.HemisphereLight('#ffffff', '#4a6b3a', 1.8));
+  const sun = new THREE.DirectionalLight('#fff4dd', 1.6);
+  sun.position.set(20, 40, 15);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048, 2048);
+  Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30 });
+  sun.shadow.camera.updateProjectionMatrix();
+  scene.add(sun);
+
+  // グラウンド（重なりのちらつきを防ぐため少しずつ高さを変える）
+  disc(0, -50, 180, '#2f8a43', 0);
+  for (let z = -120; z < 20; z += 12) flat([[-90, z], [90, z], [90, z + 6], [-90, z + 6]], '#37964b', 0.01);
+  flat([[0, 3], [24, -21], [17, -38], [0, -45], [-17, -38], [-24, -21]], '#c68e56', 0.02);
+  flat([[0, -3], [16.5, -19.4], [0, -36], [-16.5, -19.4]], '#4bab50', 0.04);
+  disc(0, 0, 3.8, '#c68e56', 0.06);
+  disc(0, -18.44, 2.7, '#c68e56', 0.06);
+  for (const s of [-1, 1]) {
+    flat([[s * 0.35, -0.25], [s * 71, -70.9], [s * 70.9, -71], [s * 0.25, -0.35]], '#fff', 0.08);
+    // バッターボックス
+    for (const [x0, z0, x1, z1] of [[0.4, -0.9, 0.45, 0.9], [1.55, -0.9, 1.6, 0.9], [0.4, -0.95, 1.6, -0.9], [0.4, 0.9, 1.6, 0.95]]) {
+      flat([[s * x0, z0], [s * x1, z0], [s * x1, z1], [s * x0, z1]], '#fff', 0.09);
+    }
+  }
+  flat([[-0.22, -0.22], [0.22, -0.22], [0.22, 0], [0, 0.22], [-0.22, 0]], '#fff', 0.1);
+  add(new THREE.BoxGeometry(0.6, 0.04, 0.15), '#fff', 0, 0.09, -18.44);
+
+  const bases = [[19.4, -19.4], [0, -38.8], [-19.4, -19.4]].map(([x, z]) => {
+    const m = add(new THREE.BoxGeometry(0.7, 0.18, 0.7), '#fff', x, 0.1, z);
+    m.rotation.y = Math.PI / 4;
+    return m;
+  });
+  const runners = [51, 24, 1, 33].map((no, i) => makePlayer(...BASE_RUN[i], no, { arms: 'run', helmet: true }));
+
+  buildStadium();
+
+  // 選手
+  const pitcher = makePlayer(0, -18.44, 18, { arms: 'pitch' });
+  const shoulder = new THREE.Group();
+  shoulder.position.set(0.25, 1.49, 0);
+  pitcher.group.add(shoulder);
+  makeArm(pitcher.mats, [0, 0, 0], [0.05, 0.3, 0], [0.02, 0.58, 0.03], shoulder);
+
+  const fielders = [3, 4, 6, 5, 7, 8, 9].map((no, i) => makePlayer(...FIELD_POS[i], no));
+
+  const catcher = makePlayer(...CATCHER_POS, 27, { helmet: true });
+
+  // 打者は少し背中を向けて立ち、背番号が見える
+  const batter = makePlayer(-1.05, 0.1, 51, { arms: 'none', helmet: true, face: Math.PI * 0.77 });
+  const bat = new THREE.Group();
+  bat.position.set(-0.72, 1.18, 0.12);
+  add(new THREE.CylinderGeometry(0.045, 0.022, 0.95, 16), '#a8713a', 0, 0.47, 0, bat);
+  add(new THREE.CylinderGeometry(0.026, 0.026, 0.22, 12), '#222', 0, 0.09, 0, bat);   // 握りのテープ
+  add(new THREE.CylinderGeometry(0.036, 0.036, 0.025, 12), '#222', 0, -0.015, 0, bat);
+  scene.add(bat);
+  batter.group.updateMatrixWorld();
+  const local = (x, y, z) => batter.group.worldToLocal(new THREE.Vector3(x, y, z)).toArray();
+  const gloves = new THREE.MeshLambertMaterial({ color: '#202020' });
+  for (const s of [-1, 1]) {
+    const from = [s * 0.25, 1.49, 0];
+    const to = local(-0.72, s > 0 ? 1.18 : 1.26, 0.12);
+    const elbow = from.map((v, i) => (v + to[i]) / 2);
+    elbow[1] -= 0.14;
+    makeArm(batter.mats, from, elbow, to, batter.group, gloves);
+  }
+  // 打者とバットをまとめて、左右反転するだけで左打席に立てるようにする
+  const rig = new THREE.Group();
+  rig.add(batter.group, bat);
+  scene.add(rig);
+
+  // ボール、影、ストライクゾーン、カーソル
+  const ballMesh = add(new THREE.SphereGeometry(0.055, 24, 18), '#fff', 0, 0, 0);
+  // 縫い目を描いて、回転が見えるようにする
+  const skin = document.createElement('canvas');
+  skin.width = 256; skin.height = 128;
+  const pen = skin.getContext('2d');
+  pen.fillStyle = '#fff'; pen.fillRect(0, 0, 256, 128);
+  pen.strokeStyle = '#d12f2f'; pen.lineWidth = 7; pen.setLineDash([9, 5]);
+  for (const base of [40, 88]) {
+    pen.beginPath();
+    for (let x = 0; x <= 256; x += 4) pen.lineTo(x, base + Math.sin(x / 256 * Math.PI * 4) * 22 * (base < 64 ? 1 : -1));
+    pen.stroke();
+  }
+  ballMesh.material.map = new THREE.CanvasTexture(skin);
+  ballMesh.material.map.colorSpace = THREE.SRGBColorSpace;
+  ballMesh.material.emissive.set('#333');
+  const trail = Array.from({ length: 12 }, (_, i) => {
+    const ghost = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 10),
+      new THREE.MeshBasicMaterial({ color: '#fff7c2', transparent: true, opacity: 0.55 * (1 - i / 12), depthWrite: false }));
+    scene.add(ghost);
+    return ghost;
+  });
+  const shadow = disc(0, 0, 0.09, '#1c3a1c', 0.11);
+
+  const lineMat = new THREE.LineBasicMaterial({ color: '#fff', transparent: true, opacity: 0.8 });
+  const zonePts = [[ZONE.x, ZONE.y], [ZONE.x + ZONE.w, ZONE.y], [ZONE.x + ZONE.w, ZONE.y + ZONE.h], [ZONE.x, ZONE.y + ZONE.h]]
+    .map(([px, py]) => { const w = world(px, py); return new THREE.Vector3(w.x, w.y, 0); });
+  scene.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(zonePts), lineMat));
+
+  const marker = (inner, outer, color) => {
+    const m = new THREE.Mesh(new THREE.RingGeometry(inner, outer, 40),
+      new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true }));
+    m.renderOrder = 10;
+    scene.add(m);
+    return m;
+  };
+  const meet = marker(0.128, 0.145, '#ffe14d');   // ミートカーソル（横長）
+  meet.scale.set(1, 0.7, 1);
+  const core = new THREE.Mesh(new THREE.RingGeometry(0.047, 0.057, 32),
+    new THREE.MeshBasicMaterial({ color: '#ff9a1f', depthTest: false, transparent: true }));
+  core.scale.y = 1 / 0.7;   // 芯の範囲は丸く表示する
+  core.renderOrder = 10;
+  meet.add(core);
+  const aim = marker(0.045, 0.062, '#ff5a4d');
+  // 球が来る位置を示すポイント（打つときだけ）
+  const spot = marker(0.05, 0.068, '#33e0ff');
+  spot.add(new THREE.Mesh(new THREE.CircleGeometry(0.018, 20),
+    new THREE.MeshBasicMaterial({ color: '#33e0ff', depthTest: false, transparent: true })));
+  spot.children[0].renderOrder = 10;
+
+  view = {
+    bases, runners, catcher, trail, pitcher, shoulder, fielders, batter, bat, rig, ballMesh, shadow, meet, aim, spot,
+    look: new THREE.Vector3(...CAM_LOOK),
+    ray: new THREE.Raycaster(),
+    plane: new THREE.Plane(new THREE.Vector3(0, 0, 1), 0),
+  };
+}
+
+// バットの向き。構え → ホーム上を通過 → 振り抜き
+function poseBat(s) {
+  const V = (x, y, z) => new THREE.Vector3(x, y, z).normalize();
+  const rest = V(-0.35, 0.9, 0.3), contact = V(1, -0.12, -0.1), finish = V(-0.2, 0.25, -0.95);
+  const dir = s < 0.5 ? rest.lerp(contact, s * 2) : contact.lerp(finish, s * 2 - 1);
+  view.bat.quaternion.setFromUnitVectors(V(0, 1, 0), dir.normalize());
+}
+
+function render3d(now) {
+  const attack = batting() ? 'you' : 'cpu';
+  const defense = batting() ? 'cpu' : 'you';
+  view.rig.scale.x = batSide();
+  view.batter.dress(attack, batSide() < 0);
+  view.pitcher.dress(defense);
+  view.fielders.forEach(f => f.dress(defense));
+  view.runners.forEach(r => r.dress(attack));
+  view.catcher.dress(defense);
+  view.bases.forEach((b, i) => b.material.color.set(g.bases[i] ? '#ffd668' : '#fff'));
+
+  const swingStart = ball && (batting() ? ball.swingAt : ball.cpuSwingAt);
+  poseBat(swingStart ? Math.min((now - swingStart) / 200, 1) : 0);
+
+  // なめらかに動かすため、前の描画からの実時間を使う
+  const clock = performance.now();
+  const dt = Math.min((clock - (view.clock ?? clock)) / 1000, 0.05);
+  view.clock = clock;
+  movePlayers(now, dt);
+
+  let pos = null;
+  const look = new THREE.Vector3(...CAM_LOOK);
+  const camPos = new THREE.Vector3(...CAM_POS);
+  let goal = null;
+  if (hitAnim) {
+    const elapsed = playTime(now - hitAnim.start);
+    pos = hitBallAt(hitAnim, elapsed);
+    if (elapsed >= CUT) goal = cameraGoal(hitAnim, elapsed, pos);   // それまでは打席の画面のまま
+  } else if (ball && !ball.hidden) {
+    pos = ballPos(ball, (now - ball.start) / ball.type.time);
+  }
+
+  drawBall3d(now, pos);
+
+  if (!goal) {
+    view.look.copy(look);
+    camera.position.copy(camPos);
+    view.following = null;
+  } else if (view.following !== hitAnim) {   // 暗転中に一度で切り替える
+    view.look.copy(goal.look);
+    camera.position.copy(goal.pos);
+    view.following = hitAnim;
+  } else {                                   // その後はなめらかに追う
+    const k = 1 - Math.exp(-dt * goal.rate * FAST);
+    view.look.lerp(goal.look, k);
+    camera.position.lerp(goal.pos, k);
+  }
+  camera.lookAt(view.look);
+
+  const w = world(cursor.x, cursor.y);
+  const playing = g.phase !== 'title' && g.phase !== 'over' && !hitAnim;
+  view.meet.visible = playing && batting();
+  view.aim.visible = playing && g.phase === 'aim';
+  view.meet.position.set(w.x, w.y, 0);
+  view.aim.position.set(w.x, w.y, 0);
+  view.spot.visible = g.phase === 'pitch' && batting() && !hitAnim;
+  if (view.spot.visible) {
+    const p = aimPoint(ball);
+    view.spot.position.set(p.x, p.y, 0);
+  }
+
+  renderer.render(scene, camera);
+}
+
+// ボール本体（回転つき）と、後ろに薄れていく残像を描く
+function drawBall3d(now, pos) {
+  const ballMesh = view.ballMesh;
+  ballMesh.visible = view.shadow.visible = !!pos;
+  // 遠くの打球は見失わないように大きく描く
+  const scale = pos && hitAnim ? 1 + camera.position.distanceTo(new THREE.Vector3(pos.x, pos.y, pos.z)) / 16 : 1;
+  const radius = 0.055 * scale;
+  const lift = p => new THREE.Vector3(p.x, Math.max(p.y, radius + 0.06), p.z);   // 地面にめり込ませない
+
+  // 残像：打ったあとの打球（守備の画面）だけにつける。投球にはつけない
+  let past = null;
+  if (pos && hitAnim) {
+    const e = playTime(now - hitAnim.start);
+    if (e >= CUT) past = back => e - back >= 0 ? hitBallAt(hitAnim, e - back) : null;
+  }
+  view.trail.forEach((ghost, i) => {
+    const p = past?.((i + 1) * 28);
+    ghost.visible = !!p && lift(p).distanceTo(lift(pos)) > radius * 0.8;
+    if (!ghost.visible) return;
+    ghost.position.copy(lift(p));
+    ghost.scale.setScalar(scale * (1 - i / 18));
+  });
+
+  if (!pos) { view.lastBall = null; return; }
+  ballMesh.position.copy(lift(pos));
+  ballMesh.scale.setScalar(scale);
+  view.shadow.position.set(pos.x, 0.11, pos.z);
+  view.shadow.scale.setScalar(Math.max(1, scale * 0.8));
+  // 投球は球種ごとの回転、打球は進んだ分だけ回して転がって見えるようにする
+  if (!hitAnim && ball) {
+    ballMesh.rotateOnWorldAxis(new THREE.Vector3(1, 0, 0), ball.type.spin[0]);
+    ballMesh.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), ball.type.spin[1]);
+  } else if (view.lastBall) {
+    const dx = pos.x - view.lastBall.x, dz = pos.z - view.lastBall.z, d = Math.hypot(dx, dz);
+    if (d > 0.001 && d < 8) {
+      ballMesh.rotateOnWorldAxis(new THREE.Vector3(dz / d, 0, -dx / d), Math.min(d / radius, 0.7));
+    }
+  }
+  view.lastBall = { x: pos.x, z: pos.z };
+}
+
+// ---- 画面の文字表示（3Dの上に重ねる） ----
+function poly(points, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.fill();
+}
+
+function circle(x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function text(str, x, y, size, color = '#fff', align = 'center') {
+  ctx.font = `bold ${size}px "Hiragino Kaku Gothic ProN", sans-serif`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+function drawScoreboard() {
+  ctx.fillStyle = 'rgba(10,20,30,0.88)';
+  ctx.fillRect(10, 10, 360, 98);
+  for (let i = 0; i < INNINGS; i++) text(i + 1, 130 + i * 46, 28, 15, '#9ab');
+  text('R', 290, 28, 15, '#ffd668');
+  text('H', 338, 28, 15, '#9ab');
+  ['あなた', 'CPU'].forEach((name, h) => {
+    const y = 56 + h * 32;
+    text((g.half === h ? '▶ ' : '　') + name, 18, y, 17, '#fff', 'left');
+    for (let i = 0; i < INNINGS; i++) text(g.line[h][i] ?? '-', 130 + i * 46, y, 18);
+    text(g.score[h], 290, y, 22, '#ffd668');
+    text(g.hits[h], 338, y, 18);
+  });
+
+  ctx.fillStyle = 'rgba(10,20,30,0.88)';
+  ctx.fillRect(610, 10, 180, 98);
+  [['B', g.balls, 3, '#4c6'], ['S', g.strikes, 2, '#fc3'], ['O', g.outs, 2, '#f55']]
+    .forEach(([label, n, max, color], row) => {
+      const y = 31 + row * 28;
+      text(label, 628, y, 18);
+      for (let i = 0; i < max; i++) circle(650 + i * 19, y, 7, i < n ? color : '#334');
+    });
+  [[762, 58], [740, 36], [718, 58]].forEach(([x, y], i) => {
+    poly([[x, y - 13], [x + 13, y], [x, y + 13], [x - 13, y]], g.bases[i] ? '#ffd668' : '#456');
+  });
+}
+
+function drawOverlay(now) {
+  if (g.phase === 'title' || g.phase === 'over') {
+    ctx.fillStyle = 'rgba(0,0,0,0.65)';
+    ctx.fillRect(0, 0, 800, 600);
+    if (g.phase === 'title') {
+      text('3回勝負！野球ゲーム', 400, 210, 48, '#ffd668');
+      text('表はバッティング、裏はピッチング', 400, 290, 22);
+      text('クリックでプレイボール', 400, 380, 26);
+    } else {
+      const [you, cpu] = g.score;
+      text('試合終了', 400, 180, 36);
+      text(you > cpu ? 'あなたの勝ち！' : you < cpu ? '負け…' : '引き分け', 400, 260, 56, '#ffd668');
+      text(`あなた ${you} - ${cpu} CPU`, 400, 345, 30);
+      text('クリックでもう一度', 400, 430, 24);
+    }
+    return;
+  }
+  if (now < message.until) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 128, 800, 88);
+    text(message.text, 400, 160, 40, '#ffd668');
+    text(message.sub, 400, 198, 18);
+  } else if (g.phase === 'aim') {
+    text(`${PITCHES[selected].name}：投げたい場所をクリック`, 400, 580, 20);
+  }
+}
+
+function frame() {
+  const now = performance.now();
+  if (g.phase === 'pitch') {
+    const t = (now - ball.start) / ball.type.time;
+    if (!batting() && ball.result === undefined && t >= 0.9) {
+      ball.result = cpuBatter();
+      if (ball.result) ball.cpuSwingAt = now;
+    }
+    // 振り遅れを受け付けるため、少し通過してから判定する
+    if (t >= 1.15 || (ball.swung && t >= 1)) arrive();
+  }
+  render3d(now);
+  ctx.clearRect(0, 0, 800, 600);
+  drawPitchGuide();
+  if (hitAnim && now - hitAnim.start > SLOW_UNTIL && playTime(now - hitAnim.start) < hitAnim.end) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(676, 556, 112, 32);
+    ctx.fillStyle = '#ffe066';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('▶▶ 早送り', 732, 573);
+    ctx.restore();
+  }
+  ctx.fillStyle = `rgba(0,0,0,${fadeAlpha(now)})`;
+  ctx.fillRect(0, 0, 800, 600);
+  drawScoreboard();
+  drawOverlay(now);
+  requestAnimationFrame(frame);
+}
+
+// ---- 変化球を見やすくする表示（球種の色・名前・曲がる向きの矢印だけ） ----
+const PITCH_COLOR = ['#ffffff', '#ff6fd8', '#8dff5a'];   // ストレート、カーブ、フォーク
+
+// 3Dの位置が、画面のどこに映るか
+function screenOf(p) {
+  const v = new THREE.Vector3(p.x, p.y, p.z).project(camera);
+  return [(v.x + 1) * 400, (1 - v.y) * 300];
+}
+
+function drawPitchGuide() {
+  if (!camera || hitAnim || !ball || ball.hidden || g.phase !== 'pitch' || !batting()) return;
+  const color = PITCH_COLOR[PITCHES.indexOf(ball.type)];
+  ctx.save();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.lineCap = ctx.lineJoin = 'round';
+
+  // 水色のポイントから、曲がる先への矢印
+  if ((ball.type.dx || ball.type.dy) && !ball.hbp) {
+    const from = screenOf(aimPoint(ball)), to = screenOf(world(ball.tx, ball.ty));
+    const a = Math.atan2(to[1] - from[1], to[0] - from[0]);
+    ctx.beginPath();
+    ctx.moveTo(...from); ctx.lineTo(...to);
+    for (const side of [-0.55, 0.55]) {
+      ctx.moveTo(...to);
+      ctx.lineTo(to[0] - 10 * Math.cos(a + side), to[1] - 10 * Math.sin(a + side));
+    }
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 6; ctx.stroke();
+    ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.stroke();
+  }
+
+  // 球種の名前
+  ctx.font = 'bold 22px sans-serif';
+  ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+  ctx.strokeText(ball.type.name, 400, 574);
+  ctx.fillStyle = color;
+  ctx.fillText(ball.type.name, 400, 574);
+  ctx.restore();
+}
+
+// ---- 操作 ----
+function renderControls() {
+  controls.innerHTML = '';
+  if (g.phase === 'title' || g.phase === 'over') return;
+  const button = (label, on, click) => {
+    const btn = document.createElement('button');
+    btn.textContent = label;
+    btn.className = on ? 'on' : '';
+    btn.onclick = () => { btn.blur(); click(); };
+    controls.appendChild(btn);
+  };
+  if (batting()) {
+    button('右打ち (R)', hand === 1, () => setHand(1));
+    button('左打ち (L)', hand === -1, () => setHand(-1));
+  } else {
+    PITCHES.forEach((p, i) => button(`${i + 1}. ${p.name}`, i === selected, () => { selected = i; renderControls(); }));
+  }
+}
+
+function setHand(next) {
+  if (g.phase === 'pitch') return;   // 投球中は打席を変えられない
+  hand = next;
+  renderControls();
+}
+
+// 画面上の指の位置を、ホーム上の面に投影して判定用の座標にする
+function moveCursor(e) {
+  if (!view) return;
+  const r = canvas.getBoundingClientRect();
+  const point = new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2);
+  view.ray.setFromCamera(point, camera);
+  const hit = view.ray.ray.intersectPlane(view.plane, new THREE.Vector3());
+  if (!hit || hitAnim) return;
+  const px = 400 + hit.x / SCALE;
+  const py = ZONE.y + ZONE.h - (hit.y - 0.5) / SCALE;
+  cursor.x = Math.max(ZONE.x - 50, Math.min(ZONE.x + ZONE.w + 50, px));
+  cursor.y = Math.max(ZONE.y - 50, Math.min(ZONE.y + ZONE.h + 45, py));
+}
+
+canvas.addEventListener('pointermove', moveCursor);
+canvas.addEventListener('pointerdown', e => {
+  if (!view) return;
+  moveCursor(e);
+  if (g.phase === 'title' || g.phase === 'over') startGame();
+  else if (g.phase === 'aim') throwBall(selected, cursor.x, cursor.y);
+  else swing();
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (!e.repeat) swing();
+  }
+  const key = e.key.toLowerCase();
+  if (batting() && (key === 'r' || key === 'l')) setHand(key === 'r' ? 1 : -1);
+  const n = Number(e.key) - 1;
+  if (PITCHES[n]) { selected = n; renderControls(); }
+});
+
+newGame();
+
+// 3D描画ライブラリ（Three.js）をインターネットから読み込む
+function notice(str) {
+  ctx.clearRect(0, 0, 800, 600);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(str, 400, 300);
+}
+notice('読み込み中…');
+import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js')
+  .then(lib => {
+    THREE = lib;
+    buildScene();
+    requestAnimationFrame(frame);
+  })
+  .catch(err => {
+    console.error(err);
+    notice('3Dを表示できません。ネット接続を確認して再読み込みしてください');
+  });
+</script>
+</body>
+</html>
